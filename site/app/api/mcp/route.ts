@@ -36,7 +36,7 @@ const mcpHandler = createMcpHandler(
   {
     serverInfo: {
       name: 'tidal-cli',
-      version: '1.2.4',
+      version: '1.3.0',
     },
   },
   {
