@@ -1113,29 +1113,106 @@ async function userPlaylists(ctx: Ctx, userId: string, until: number): Promise<{
   return { list };
 }
 
-// Track-IDs einer fremden Playlist, zwischengespeichert bis sie sich ändert
-async function foreignItemIds(ctx: Ctx, playlist: ForeignPlaylist | undefined, id: string): Promise<{ ids: string[]; complete: boolean; error?: string }> {
-  const stamp = playlist ? `${playlist.modified ?? ''}|${playlist.items ?? ''}` : '';
-  const key = `mx:fp:${id}`;
+// Titel/Interpreten/ISRC, die beim Lesen einer Playlist schon mitkamen, für getTrackDetails merken
+async function cacheTrackMetas(metas: Map<string, TrackMeta>): Promise<void> {
+  if (metas.size === 0) return;
   try {
-    const cached = (await kv().get(key)) as { s?: string; ids?: unknown } | null;
-    if (cached && cached.s === stamp && stamp !== '' && Array.isArray(cached.ids)) return { ids: cached.ids.map(String), complete: true };
+    for (const part of chunk(Array.from(metas.values()), 200)) {
+      const pipe = kv().pipeline();
+      for (const m of part) pipe.set(`mx:t:${m.id}`, { t: m.title, a: m.artists, i: m.isrc ?? '' }, { ex: TRACK_TTL_S });
+      await pipe.exec();
+    }
   } catch {
     // nur Zwischenspeicher
   }
+}
+
+// ob Tidal bei Playlist-Inhalten include=items.artists annimmt (spart die getrennte Abfrage der Track-Details)
+let nestedIncludeOk: boolean | null = null;
+
+// Track-IDs einer fremden Playlist, zwischengespeichert bis sie sich ändert; lange Playlists werden
+// über mehrere Aufrufe hinweg weitergelesen (Cursor und bisherige IDs werden gemerkt)
+async function foreignItemIds(ctx: Ctx, playlist: ForeignPlaylist | undefined, id: string): Promise<{ ids: string[]; complete: boolean; error?: string }> {
+  const stamp = playlist ? `${playlist.modified ?? ''}|${playlist.items ?? ''}` : '';
+  const key = `mx:fp:${id}`;
+  let ids: string[] = [];
+  let cursor: string | null = null;
   try {
-    const items = await collectItemIds(ctx, PLAYLIST_ITEMS, id);
-    if (items.complete) {
-      try {
-        await kv().set(key, { s: stamp, ids: items.ids }, { ex: FOREIGN_LIST_TTL_S });
-      } catch {
-        // nur Zwischenspeicher
+    const cached = (await kv().get(key)) as { s?: string; ids?: unknown; c?: unknown; done?: unknown } | null;
+    if (cached && cached.s === stamp && stamp !== '' && Array.isArray(cached.ids)) {
+      if (cached.done !== false) return { ids: cached.ids.map(String), complete: true };
+      if (typeof cached.c === 'string' && cached.c) {
+        ids = cached.ids.map(String);
+        cursor = cached.c;
       }
     }
-    return { ids: items.ids, complete: items.complete };
-  } catch (err) {
-    return { ids: [], complete: false, error: errMsg(err).slice(0, 200) };
+  } catch {
+    // nur Zwischenspeicher
   }
+
+  const metas = new Map<string, TrackMeta>();
+  const seen = new Set<string>();
+  let complete = false;
+  let error: string | undefined;
+  let restarted = false;
+  for (let n = 0; n < 300; n++) {
+    if (Date.now() > ctx.deadline - 5000) break;
+    const useNested = nestedIncludeOk !== false;
+    const query: Record<string, unknown> = useNested ? { countryCode: ctx.countryCode, include: ['items', 'items.artists'] } : {};
+    let page: Page;
+    try {
+      page = await getPage(ctx, PLAYLIST_ITEMS, id, query, cursor);
+      if (useNested) nestedIncludeOk = true;
+    } catch (err) {
+      if (useNested && nestedIncludeOk === null && isPermanent(err)) {
+        nestedIncludeOk = false; // ohne Details weiterlesen
+        continue;
+      }
+      if (cursor && !restarted && ids.length > 0) {
+        // gemerkter Cursor evtl. abgelaufen → von vorn beginnen
+        restarted = true;
+        ids = [];
+        cursor = null;
+        continue;
+      }
+      error = errMsg(err).slice(0, 200);
+      break;
+    }
+    const names = new Map<string, string>();
+    for (const inc of page.included) {
+      if (inc?.type === 'artists' && inc.id != null && typeof inc.attributes?.name === 'string') names.set(String(inc.id), inc.attributes.name);
+    }
+    for (const inc of page.included) {
+      if (inc?.type !== 'tracks' || inc.id == null) continue;
+      const a = inc.attributes ?? {};
+      const rels: any[] = Array.isArray(inc.relationships?.artists?.data) ? inc.relationships.artists.data : [];
+      const artists = rels.map((r: any) => names.get(String(r?.id)) ?? '').filter((x: string) => x.length > 0);
+      if (typeof a.title === 'string' && a.title && artists.length > 0) {
+        const tid = String(inc.id);
+        metas.set(tid, { id: tid, title: a.title, artists, isrc: typeof a.isrc === 'string' && a.isrc ? a.isrc.toUpperCase() : undefined });
+      }
+    }
+    for (const item of page.data) {
+      if (item?.type === 'tracks' && item.id != null) ids.push(String(item.id));
+    }
+    if (!page.next || seen.has(page.next) || page.next === cursor) {
+      complete = true;
+      cursor = null;
+      break;
+    }
+    seen.add(page.next);
+    cursor = page.next;
+  }
+
+  await cacheTrackMetas(metas);
+  if (stamp !== '' && (complete || cursor)) {
+    try {
+      await kv().set(key, complete ? { s: stamp, ids } : { s: stamp, ids, c: cursor, done: false }, { ex: FOREIGN_LIST_TTL_S });
+    } catch {
+      // nur Zwischenspeicher
+    }
+  }
+  return { ids, complete, error };
 }
 
 function songLabel(meta: TrackMeta | undefined): string | null {
