@@ -1342,6 +1342,7 @@ interface OverlapArgs {
   searchQueries?: string[];
   searchPages?: number;
   minItems?: number;
+  maxItems?: number;
   // Rangliste: Playlists nach Anteil sortieren (mit Mindestzahl gemeinsamer Songs) und kürzen
   top?: number;
   minShared?: number;
@@ -1384,7 +1385,7 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     const minItems = args.minItems ?? 20;
     const candidates = Array.from(fromSearch.values())
       .filter((p) => p.type === 'USER' && !index.lists.has(p.id) && !explicitIds.has(p.id))
-      .filter((p) => (p.items ?? 0) >= minItems && (p.items ?? 0) <= 3000)
+      .filter((p) => (p.items ?? 0) >= minItems && (p.items ?? 0) <= (args.maxItems ?? 1000))
       .sort((a, b) => (hits.get(b.id) ?? 0) - (hits.get(a.id) ?? 0) || (b.items ?? 0) - (a.items ?? 0));
     const room = Math.max(0, 60 - pids.length);
     pids = dedupe(pids.concat(candidates.slice(0, room).map((p) => p.id)));
@@ -1419,8 +1420,10 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
       lists.set(pid, { ids: c.ids.map(String), complete: true });
     }
   });
+  // kleine Playlists zuerst lesen – so werden pro Aufruf möglichst viele fertig
+  const sizeOf = (pid: string) => info.list.get(pid)?.items ?? 0;
   await mapLimit(
-    pids.filter((pid) => !lists.has(pid)),
+    pids.filter((pid) => !lists.has(pid)).sort((a, b) => sizeOf(a) - sizeOf(b)),
     3,
     async (pid) => {
       if (Date.now() > started + 36000) {
@@ -1797,12 +1800,13 @@ export function registerMaximTools(server: McpServer) {
       searchQueries: flexList(20).optional().describe('Find user playlists by these searches and compare them too (see tidal_taste_overlap)'),
       searchPages: flexInt(1, 5).optional().describe('With searchQueries: result pages per query (default 1)'),
       minItems: flexInt(0, 10000).optional().describe('With searchQueries: only playlists with at least this many tracks (default 20)'),
+      maxItems: flexInt(1, 10000).optional().describe('With searchQueries: only playlists with at most this many tracks (default 1000)'),
       top: flexInt(1, 60).optional().describe('With playlistIds/searchQueries: only the best playlists by share'),
       minShared: flexInt(1, 1000).optional().describe('With top: minimum number of shared songs (default 1)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Library & History Check' },
     async (
-      { trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs, searchQueries, searchPages, minItems, top, minShared },
+      { trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs, searchQueries, searchPages, minItems, maxItems, top, minShared },
       extra,
     ) => {
       const started = Date.now();
@@ -1819,6 +1823,7 @@ export function registerMaximTools(server: McpServer) {
             searchQueries,
             searchPages,
             minItems,
+            maxItems,
             top,
             minShared,
           }),
@@ -2148,6 +2153,7 @@ export function registerMaximTools(server: McpServer) {
       searchQueries: z.array(z.string().min(1)).max(20).optional().describe('Find user playlists by these searches and compare them too (own playlists are left out)'),
       searchPages: z.number().int().min(1).max(5).optional().describe('With searchQueries: result pages per query (default 1)'),
       minItems: z.number().int().min(0).max(10000).optional().describe('With searchQueries: only playlists with at least this many tracks (default 20)'),
+      maxItems: z.number().int().min(1).max(10000).optional().describe('With searchQueries: only playlists with at most this many tracks (default 1000)'),
       top: z.number().int().min(1).max(60).optional().describe('Only the best playlists by share'),
       minShared: z.number().int().min(1).max(1000).optional().describe('With top: minimum number of shared songs (default 1)'),
     },
