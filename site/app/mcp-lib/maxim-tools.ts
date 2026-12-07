@@ -81,6 +81,27 @@ function dedupe(values: string[]): string[] {
   return out;
 }
 
+// Zusatz-Parameter bestehender Tools kommen bei Clients mit zwischengespeichertem (altem) Schema
+// als Text an – Listen daher auch als JSON-Text oder kommagetrennt annehmen, Zahlen umwandeln
+function parseList(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const s = value.trim();
+  if (s.startsWith('[')) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      // als einfache Liste weiter
+    }
+  }
+  return s
+    .split(/[,;\n]+/)
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+}
+
+const flexList = (max: number) => z.preprocess(parseList, z.array(z.string().min(1)).max(max));
+const flexInt = (min: number, max: number) => z.coerce.number().int().min(min).max(max);
+
 function chunk<T>(values: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < values.length; i += size) out.push(values.slice(i, i + size));
@@ -983,10 +1004,15 @@ function displayName(user: any): string | null {
 }
 
 // Playlists per ID nachladen (Name, Größe, Typ, Ersteller)
-async function playlistsByIds(ctx: Ctx, ids: string[], until: number): Promise<{ list: Map<string, ForeignPlaylist>; names: Map<string, string | null>; errors: string[] }> {
+async function playlistsByIds(
+  ctx: Ctx,
+  ids: string[],
+  until: number,
+): Promise<{ list: Map<string, ForeignPlaylist>; names: Map<string, string | null>; errors: string[]; ownerErrors: Map<string, string> }> {
   const list = new Map<string, ForeignPlaylist>();
   const names = new Map<string, string | null>();
   const errors: string[] = [];
+  const ownerErrors = new Map<string, string>();
   for (const part of chunk(dedupe(ids), 20)) {
     if (Date.now() > until) {
       errors.push('Zeitbudget erschöpft – Rest nicht nachgeladen');
@@ -1013,7 +1039,27 @@ async function playlistsByIds(ctx: Ctx, ids: string[], until: number): Promise<{
       }
     }
   }
-  return { list, names, errors };
+  // Ersteller fehlen bei fremden Playlists oft in der Sammelabfrage → einzeln über die Beziehung nachfragen
+  const missing = Array.from(list.values()).filter((p) => p.owners.length === 0 && p.type !== 'EDITORIAL');
+  await mapLimit(missing, 3, async (p) => {
+    if (Date.now() > until) return;
+    try {
+      const body = await apiCall(ctx, 'GET', '/playlists/{id}/relationships/owners', {
+        path: { id: p.id },
+        query: { countryCode: ctx.countryCode, include: ['owners'] },
+      });
+      const data: any[] = Array.isArray(body?.data) ? body.data : [];
+      const owners = data.map((d) => (d?.id != null ? String(d.id) : '')).filter((id) => id.length > 0);
+      if (owners.length > 0) list.set(p.id, { ...p, owners });
+      for (const inc of Array.isArray(body?.included) ? body.included : []) {
+        if (inc?.type === 'users' && inc.id != null) names.set(String(inc.id), displayName(inc));
+      }
+      if (owners.length === 0) ownerErrors.set(p.id, `keine Ersteller (Antwort: ${JSON.stringify(body).slice(0, 200)})`);
+    } catch (err) {
+      ownerErrors.set(p.id, errMsg(err).slice(0, 200));
+    }
+  });
+  return { list, names, errors, ownerErrors };
 }
 
 // eine Playlist-Suche (neue Tidal-Schnittstelle: /searchResults?filter[query]=…)
@@ -1383,13 +1429,20 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
 }
 
 // Für tools.ts: Ersteller zu Playlist-Suchtreffern und öffentliche Profile anderer Nutzer
-export async function maximPlaylistOwners(bearerToken: string, ids: string[]): Promise<Map<string, { owners: string[]; ownerName: string | null }>> {
+export async function maximPlaylistOwners(
+  bearerToken: string,
+  ids: string[],
+): Promise<Map<string, { owners: string[]; ownerName: string | null; ownerError?: string }>> {
   const started = Date.now();
   const ctx = await getContext(bearerToken, started);
-  const info = await playlistsByIds(ctx, ids, started + 20000);
-  const out = new Map<string, { owners: string[]; ownerName: string | null }>();
+  const info = await playlistsByIds(ctx, ids, started + 25000);
+  const out = new Map<string, { owners: string[]; ownerName: string | null; ownerError?: string }>();
   info.list.forEach((p, id) => {
-    out.set(id, { owners: p.owners, ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null });
+    out.set(id, {
+      owners: p.owners,
+      ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null,
+      ownerError: p.owners.length === 0 ? info.ownerErrors.get(id) : undefined,
+    });
   });
   return out;
 }
@@ -1614,11 +1667,11 @@ export function registerMaximTools(server: McpServer) {
       trackIds: z.array(z.string()).min(1).max(300).describe('Tidal track IDs to check'),
       windowDays: z.number().int().min(0).max(3650).optional().describe('History window in days (default 365)'),
       includeFavorites: z.boolean().optional().describe('Treat favorited tracks as owned (default true)'),
-      playlistIds: z.array(z.string().min(1)).max(60).optional().describe('Foreign playlists to compare as a whole (see tidal_taste_overlap)'),
-      excludeOwnPlaylists: z.array(z.string()).max(50).optional().describe('With playlistIds: own playlists (ID or name) that should not count'),
-      breakdownPlaylistIds: z.array(z.string()).max(60).optional().describe('With playlistIds: own playlists to break the shared songs down by'),
-      samples: z.number().int().min(0).max(40).optional().describe('With playlistIds: examples of shared songs (default 10)'),
-      newSongs: z.number().int().min(0).max(300).optional().describe('With playlistIds: songs not in the library yet (default 0)'),
+      playlistIds: flexList(60).optional().describe('Foreign playlists to compare as a whole (see tidal_taste_overlap)'),
+      excludeOwnPlaylists: flexList(50).optional().describe('With playlistIds: own playlists (ID or name) that should not count'),
+      breakdownPlaylistIds: flexList(60).optional().describe('With playlistIds: own playlists to break the shared songs down by'),
+      samples: flexInt(0, 40).optional().describe('With playlistIds: examples of shared songs (default 10)'),
+      newSongs: flexInt(0, 300).optional().describe('With playlistIds: songs not in the library yet (default 0)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Library & History Check' },
     async ({ trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs }, extra) => {

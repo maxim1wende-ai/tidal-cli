@@ -86,7 +86,7 @@ export function registerTools(server: McpServer) {
         const owners = await maximPlaylistOwners(token, results.map((r) => String(r.id)));
         for (const r of results) {
           const o = owners.get(String(r.id));
-          if (o) r.extra = { ...(r.extra ?? {}), owners: o.owners, ownerName: o.ownerName };
+          if (o) r.extra = { ...(r.extra ?? {}), owners: o.owners, ownerName: o.ownerName, ownerError: o.ownerError };
         }
       } catch {
         // ohne Ersteller weiter
@@ -424,7 +424,7 @@ export function registerTools(server: McpServer) {
   // === User ===
   server.tool('tidal_user_profile', 'Get your Tidal user profile, or with userId the public profile of another user (display name if available and the playlists Tidal shows to others)', {
     userId: z.string().optional().describe('Another user\'s ID (omit for your own profile)'),
-    minItems: z.number().int().min(0).max(10000).optional().describe('With userId: leave out playlists with fewer tracks'),
+    minItems: z.coerce.number().int().min(0).max(10000).optional().describe('With userId: leave out playlists with fewer tracks'),
   },
   { readOnlyHint: true, destructiveHint: false, openWorldHint: false, title: 'User Profile' },
   async ({ userId, minItems }, extra) => {
