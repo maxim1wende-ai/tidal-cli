@@ -1113,6 +1113,293 @@ function songLabel(meta: TrackMeta | undefined): string | null {
   return meta.artists.length > 0 ? `${meta.title} – ${meta.artists.join(', ')}` : meta.title;
 }
 
+interface PlaylistSearchArgs {
+  queries: string[];
+  pages?: number;
+  userOnly?: boolean;
+  minItems?: number;
+  limit?: number;
+}
+
+async function playlistSearchResult(ctx: Ctx, started: number, args: PlaylistSearchArgs): Promise<Record<string, unknown>> {
+  const found = new Map<string, ForeignPlaylist>();
+  const hits = new Map<string, string[]>();
+  const errors: string[] = [];
+  const searched: string[] = [];
+  const skipped: string[] = [];
+  await mapLimit(dedupe(args.queries), 3, async (q) => {
+    if (Date.now() > started + 34000) {
+      skipped.push(q);
+      return;
+    }
+    const r = await searchPlaylists(ctx, q, args.pages ?? 1, started + 36000);
+    if (r.error) errors.push(`${q}: ${r.error}`);
+    else searched.push(q);
+    for (const id of r.ids) {
+      const p = r.found.get(id);
+      if (!p) continue;
+      if (!found.has(id)) found.set(id, p);
+      hits.set(id, (hits.get(id) ?? []).concat(q));
+    }
+  });
+  // Ersteller und fehlende Angaben nachladen (die Suche liefert sie meist nicht mit)
+  const need = Array.from(found.values())
+    .filter((p) => p.owners.length === 0 || p.type === null)
+    .map((p) => p.id);
+  const info = await playlistsByIds(ctx, need, started + 50000);
+  info.list.forEach((p, id) => {
+    const old = found.get(id);
+    found.set(id, { ...p, name: p.name !== 'Untitled' ? p.name : (old?.name ?? p.name) });
+  });
+  errors.push(...info.errors);
+
+  let list = Array.from(found.values());
+  if (args.userOnly ?? true) list = list.filter((p) => p.type === 'USER' || p.type === null);
+  if (args.minItems) list = list.filter((p) => (p.items ?? 0) >= (args.minItems ?? 0));
+  list.sort((a, b) => (hits.get(b.id)?.length ?? 0) - (hits.get(a.id)?.length ?? 0) || (b.items ?? 0) - (a.items ?? 0));
+  const owners = new Map<string, { playlists: number; tracks: number }>();
+  for (const p of list) {
+    for (const o of p.owners) {
+      const e = owners.get(o) ?? { playlists: 0, tracks: 0 };
+      e.playlists++;
+      e.tracks += p.items ?? 0;
+      owners.set(o, e);
+    }
+  }
+  return {
+    searched,
+    skipped: skipped.length > 0 ? skipped : undefined,
+    errors: errors.length > 0 ? errors.slice(0, 10) : undefined,
+    found: found.size,
+    matching: list.length,
+    playlists: list.slice(0, args.limit ?? 80).map((p) => ({
+      id: p.id,
+      name: p.name,
+      items: p.items,
+      followers: p.followers,
+      type: p.type,
+      access: p.access,
+      owners: p.owners,
+      ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null,
+      queries: hits.get(p.id) ?? [],
+    })),
+    owners: Array.from(owners.entries())
+      .sort((a, b) => b[1].playlists - a[1].playlists || b[1].tracks - a[1].tracks)
+      .slice(0, 60)
+      .map(([id, e]) => ({ id, name: info.names.get(id) ?? null, ...e })),
+    api: { requests: ctx.requests, rateLimited: ctx.rateLimited },
+  };
+}
+
+async function userPlaylistsResult(ctx: Ctx, started: number, uid: string, minItems?: number, publicOnly?: boolean): Promise<Record<string, unknown>> {
+  let name: string | null = null;
+  let nameError: string | undefined;
+  try {
+    const body = await apiCall(ctx, 'GET', '/users/{id}', { path: { id: uid } });
+    const doc = body?.data;
+    name = displayName(Array.isArray(doc) ? doc[0] : doc);
+  } catch (err) {
+    nameError = errMsg(err).slice(0, 160);
+  }
+  const r = await userPlaylists(ctx, uid, started + 48000);
+  let list = r.list;
+  if (publicOnly ?? true) list = list.filter((p) => p.access === 'PUBLIC' || p.access === null);
+  if (minItems) list = list.filter((p) => (p.items ?? 0) >= minItems);
+  return {
+    userId: uid,
+    name,
+    nameError,
+    error: r.error,
+    count: list.length,
+    tracks: list.reduce((sum, p) => sum + (p.items ?? 0), 0),
+    playlists: list.map((p) => ({
+      id: p.id,
+      name: p.name,
+      items: p.items,
+      followers: p.followers,
+      type: p.type,
+      access: p.access,
+      modified: p.modified ? p.modified.slice(0, 10) : null,
+    })),
+  };
+}
+
+interface OverlapArgs {
+  playlistIds: string[];
+  excludeOwnPlaylists?: string[];
+  breakdownPlaylistIds?: string[];
+  includeFavorites?: boolean;
+  samples?: number;
+  newSongs?: number;
+}
+
+async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs): Promise<Record<string, unknown>> {
+  const exclude = new Set<string>();
+  for (const v of args.excludeOwnPlaylists ?? []) {
+    const t = v.trim();
+    if (t) {
+      exclude.add(t);
+      exclude.add(t.toLowerCase());
+    }
+  }
+  const index = await buildLibraryIndex(ctx, started + 15000, args.includeFavorites ?? true, exclude);
+  const pids = dedupe(args.playlistIds);
+  const info = await playlistsByIds(ctx, pids, started + 20000);
+  const lists = new Map<string, { ids: string[]; complete: boolean; error?: string }>();
+  await mapLimit(pids, 3, async (pid) => {
+    if (Date.now() > started + 36000) {
+      lists.set(pid, { ids: [], complete: false, error: 'noch nicht gelesen (Zeitbudget)' });
+      return;
+    }
+    lists.set(pid, await foreignItemIds(ctx, info.list.get(pid), pid));
+  });
+  const allIds = dedupe(pids.reduce<string[]>((acc, pid) => acc.concat(lists.get(pid)?.ids ?? []), []));
+  const details = await getTrackDetails(ctx, allIds, started + 48000);
+
+  // gleiche ID, gleiche ISRC oder gleicher Titel + Interpret = ein Song
+  interface Group {
+    ids: string[];
+    owned: string | null;
+    lists: Set<string>;
+    first: number;
+  }
+  const alias = new Map<string, number>();
+  const groups: Group[] = [];
+  const groupOf = new Map<string, number>();
+  for (const pid of pids) {
+    for (const id of lists.get(pid)?.ids ?? []) {
+      const meta = details.map.get(id);
+      if (!meta && !index.ids.has(id)) continue; // nicht verfügbar → nicht vergleichbar
+      let g = groupOf.get(id);
+      if (g === undefined) {
+        const keys = [`id:${id}`];
+        if (meta?.isrc) keys.push(`isrc:${meta.isrc}`);
+        if (meta) for (const k of songKeys(meta)) keys.push(`song:${k}`);
+        g = -1;
+        for (const k of keys) {
+          const v = alias.get(k);
+          if (v !== undefined) {
+            g = v;
+            break;
+          }
+        }
+        if (g < 0) {
+          g = groups.length;
+          groups.push({ ids: [], owned: null, lists: new Set(), first: groups.length });
+        }
+        for (const k of keys) if (!alias.has(k)) alias.set(k, g);
+        groupOf.set(id, g);
+        groups[g].ids.push(id);
+        if (!groups[g].owned) groups[g].owned = ownedWhere(index, id, meta);
+      }
+      groups[g].lists.add(pid);
+    }
+  }
+
+  const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
+  const perList = pids.map((pid) => {
+    const entry = lists.get(pid);
+    const songs = new Set<number>();
+    for (const id of entry?.ids ?? []) {
+      const g = groupOf.get(id);
+      if (g !== undefined) songs.add(g);
+    }
+    let shared = 0;
+    songs.forEach((g) => {
+      if (groups[g].owned) shared++;
+    });
+    const p = info.list.get(pid);
+    return {
+      id: pid,
+      name: p?.name ?? null,
+      owner: p?.owners[0] ?? null,
+      tracks: entry?.ids.length ?? 0,
+      songs: songs.size,
+      shared,
+      share: pct(shared, songs.size),
+      complete: entry?.complete ?? false,
+      error: entry?.error,
+    };
+  });
+
+  const ownedGroups = groups.filter((g) => g.owned);
+  const label = (g: Group): string | null => {
+    for (const id of g.ids) {
+      const l = songLabel(details.map.get(id));
+      if (l) return l;
+    }
+    return null;
+  };
+  const byFrequency = (a: Group, b: Group) => b.lists.size - a.lists.size || a.first - b.first;
+
+  // Aufschlüsselung der gemeinsamen Songs nach eigenen Playlists (z. B. Genres)
+  let breakdown: Array<{ id: string; name: string; shared: number }> | undefined;
+  if (args.breakdownPlaylistIds && args.breakdownPlaylistIds.length > 0) {
+    breakdown = [];
+    for (const bid of dedupe(args.breakdownPlaylistIds)) {
+      const own = index.lists.get(bid);
+      if (!own) continue;
+      const idSet = new Set(own.ids);
+      const isrcSet = new Set(own.isrcs);
+      const keySet = new Set(own.keys);
+      let shared = 0;
+      for (const g of ownedGroups) {
+        const hit = g.ids.some((id) => {
+          if (idSet.has(id)) return true;
+          const meta = details.map.get(id);
+          if (meta?.isrc && isrcSet.has(meta.isrc)) return true;
+          return meta ? songKeys(meta).some((k) => keySet.has(k)) : false;
+        });
+        if (hit) shared++;
+      }
+      breakdown.push({ id: bid, name: own.name, shared });
+    }
+    breakdown.sort((a, b) => b.shared - a.shared);
+  }
+
+  const complete = index.complete && details.complete && pids.every((pid) => lists.get(pid)?.complete === true);
+  return {
+    complete,
+    library: librarySummary(index),
+    excluded: exclude.size > 0 ? Array.from(new Set(Array.from(exclude).map((v) => v.toLowerCase()))) : undefined,
+    total: { songs: groups.length, shared: ownedGroups.length, share: pct(ownedGroups.length, groups.length) },
+    playlists: perList,
+    breakdown,
+    samples: ownedGroups
+      .slice()
+      .sort(byFrequency)
+      .slice(0, args.samples ?? 10)
+      .map((g) => ({ song: label(g), where: g.owned, inPlaylists: g.lists.size })),
+    newSongs:
+      (args.newSongs ?? 0) > 0
+        ? groups
+            .filter((g) => !g.owned)
+            .sort(byFrequency)
+            .slice(0, args.newSongs)
+            .map((g) => ({ id: g.ids.find((id) => details.map.has(id)) ?? g.ids[0], song: label(g), inPlaylists: g.lists.size }))
+        : undefined,
+    api: { requests: ctx.requests, rateLimited: ctx.rateLimited, lookups: ctx.lookups },
+  };
+}
+
+// Für tools.ts: Ersteller zu Playlist-Suchtreffern und öffentliche Profile anderer Nutzer
+export async function maximPlaylistOwners(bearerToken: string, ids: string[]): Promise<Map<string, { owners: string[]; ownerName: string | null }>> {
+  const started = Date.now();
+  const ctx = await getContext(bearerToken, started);
+  const info = await playlistsByIds(ctx, ids, started + 20000);
+  const out = new Map<string, { owners: string[]; ownerName: string | null }>();
+  info.list.forEach((p, id) => {
+    out.set(id, { owners: p.owners, ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null });
+  });
+  return out;
+}
+
+export async function maximPublicUser(bearerToken: string, userId: string, minItems?: number, publicOnly?: boolean): Promise<Record<string, unknown>> {
+  const started = Date.now();
+  const ctx = await getContext(bearerToken, started);
+  return userPlaylistsResult(ctx, started, userId, minItems, publicOnly);
+}
+
 // ---------- Tools ----------
 
 export function registerMaximTools(server: McpServer) {
@@ -1322,16 +1609,26 @@ export function registerMaximTools(server: McpServer) {
 
   server.tool(
     'tidal_library_check',
-    'Check track IDs against ALL own playlists (except "Tagesmix ·" ones), the favorites and the Tagesmix history (default 365 days). Other versions of the same song count as owned (same ISRC or same title + artist). Returns ok and blocked tracks with the reason. If libraryComplete is false, simply call again.',
+    'Check track IDs against ALL own playlists (except "Tagesmix ·" ones), the favorites and the Tagesmix history (default 365 days). Other versions of the same song count as owned (same ISRC or same title + artist). Returns ok and blocked tracks with the reason. If libraryComplete is false, simply call again. With playlistIds, whole foreign playlists are compared instead (same result as tidal_taste_overlap; trackIds are then ignored).',
     {
       trackIds: z.array(z.string()).min(1).max(300).describe('Tidal track IDs to check'),
       windowDays: z.number().int().min(0).max(3650).optional().describe('History window in days (default 365)'),
       includeFavorites: z.boolean().optional().describe('Treat favorited tracks as owned (default true)'),
+      playlistIds: z.array(z.string().min(1)).max(60).optional().describe('Foreign playlists to compare as a whole (see tidal_taste_overlap)'),
+      excludeOwnPlaylists: z.array(z.string()).max(50).optional().describe('With playlistIds: own playlists (ID or name) that should not count'),
+      breakdownPlaylistIds: z.array(z.string()).max(60).optional().describe('With playlistIds: own playlists to break the shared songs down by'),
+      samples: z.number().int().min(0).max(40).optional().describe('With playlistIds: examples of shared songs (default 10)'),
+      newSongs: z.number().int().min(0).max(300).optional().describe('With playlistIds: songs not in the library yet (default 0)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Library & History Check' },
-    async ({ trackIds, windowDays, includeFavorites }, extra) => {
+    async ({ trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs }, extra) => {
       const started = Date.now();
       const ctx = await getContext(extractToken(extra), started);
+      if (playlistIds && playlistIds.length > 0) {
+        return text(
+          await tasteOverlapResult(ctx, started, { playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, includeFavorites, samples, newSongs }),
+        );
+      }
       const ids = dedupe(trackIds);
       const index = await buildLibraryIndex(ctx, started + 30000, includeFavorites ?? true);
       const details = await getTrackDetails(ctx, ids, started + 48000);
@@ -1611,76 +1908,10 @@ export function registerMaximTools(server: McpServer) {
       limit: z.number().int().min(1).max(300).optional().describe('Max number of playlists returned (default 80)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Playlist Search' },
-    async ({ queries, pages, userOnly, minItems, limit }, extra) => {
+    async (args, extra) => {
       const started = Date.now();
       const ctx = await getContext(extractToken(extra), started);
-      const found = new Map<string, ForeignPlaylist>();
-      const hits = new Map<string, string[]>();
-      const errors: string[] = [];
-      const searched: string[] = [];
-      const skipped: string[] = [];
-      await mapLimit(dedupe(queries), 3, async (q) => {
-        if (Date.now() > started + 34000) {
-          skipped.push(q);
-          return;
-        }
-        const r = await searchPlaylists(ctx, q, pages ?? 1, started + 36000);
-        if (r.error) errors.push(`${q}: ${r.error}`);
-        else searched.push(q);
-        for (const id of r.ids) {
-          const p = r.found.get(id);
-          if (!p) continue;
-          if (!found.has(id)) found.set(id, p);
-          hits.set(id, (hits.get(id) ?? []).concat(q));
-        }
-      });
-      // Ersteller und fehlende Angaben nachladen (die Suche liefert sie meist nicht mit)
-      const need = Array.from(found.values())
-        .filter((p) => p.owners.length === 0 || p.type === null)
-        .map((p) => p.id);
-      const info = await playlistsByIds(ctx, need, started + 50000);
-      info.list.forEach((p, id) => {
-        const old = found.get(id);
-        found.set(id, { ...p, name: p.name !== 'Untitled' ? p.name : (old?.name ?? p.name) });
-      });
-      errors.push(...info.errors);
-
-      let list = Array.from(found.values());
-      if (userOnly ?? true) list = list.filter((p) => p.type === 'USER' || p.type === null);
-      if (minItems) list = list.filter((p) => (p.items ?? 0) >= minItems);
-      list.sort((a, b) => (hits.get(b.id)?.length ?? 0) - (hits.get(a.id)?.length ?? 0) || (b.items ?? 0) - (a.items ?? 0));
-      const owners = new Map<string, { playlists: number; tracks: number }>();
-      for (const p of list) {
-        for (const o of p.owners) {
-          const e = owners.get(o) ?? { playlists: 0, tracks: 0 };
-          e.playlists++;
-          e.tracks += p.items ?? 0;
-          owners.set(o, e);
-        }
-      }
-      return text({
-        searched,
-        skipped: skipped.length > 0 ? skipped : undefined,
-        errors: errors.length > 0 ? errors.slice(0, 10) : undefined,
-        found: found.size,
-        matching: list.length,
-        playlists: list.slice(0, limit ?? 80).map((p) => ({
-          id: p.id,
-          name: p.name,
-          items: p.items,
-          followers: p.followers,
-          type: p.type,
-          access: p.access,
-          owners: p.owners,
-          ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null,
-          queries: hits.get(p.id) ?? [],
-        })),
-        owners: Array.from(owners.entries())
-          .sort((a, b) => b[1].playlists - a[1].playlists || b[1].tracks - a[1].tracks)
-          .slice(0, 60)
-          .map(([id, e]) => ({ id, name: info.names.get(id) ?? null, ...e })),
-        api: { requests: ctx.requests, rateLimited: ctx.rateLimited },
-      });
+      return text(await playlistSearchResult(ctx, started, args));
     },
   );
 
@@ -1699,36 +1930,8 @@ export function registerMaximTools(server: McpServer) {
       const ids = dedupe(userIds);
       const results = new Map<string, Record<string, unknown>>();
       await mapLimit(ids, 2, async (uid) => {
-        let name: string | null = null;
-        let nameError: string | undefined;
-        try {
-          const body = await apiCall(ctx, 'GET', '/users/{id}', { path: { id: uid } });
-          const doc = body?.data;
-          name = displayName(Array.isArray(doc) ? doc[0] : doc);
-        } catch (err) {
-          nameError = errMsg(err).slice(0, 160);
-        }
-        const r = await userPlaylists(ctx, uid, started + 48000);
-        let list = r.list;
-        if (publicOnly ?? true) list = list.filter((p) => p.access === 'PUBLIC' || p.access === null);
-        if (minItems) list = list.filter((p) => (p.items ?? 0) >= minItems);
-        results.set(uid, {
-          userId: uid,
-          name,
-          nameError,
-          error: r.error,
-          count: list.length,
-          tracks: list.reduce((sum, p) => sum + (p.items ?? 0), 0),
-          playlists: list.map((p) => ({
-            id: p.id,
-            name: p.name,
-            items: p.items,
-            followers: p.followers,
-            type: p.type,
-            access: p.access,
-            modified: p.modified ? p.modified.slice(0, 10) : null,
-          })),
-        });
+        if (Date.now() > started + 40000) return;
+        results.set(uid, await userPlaylistsResult(ctx, started, uid, minItems, publicOnly));
       });
       return text({
         users: ids.map((uid) => results.get(uid) ?? { userId: uid, error: 'nicht abgefragt (Zeitbudget)' }),
@@ -1749,162 +1952,10 @@ export function registerMaximTools(server: McpServer) {
       newSongs: z.number().int().min(0).max(300).optional().describe('Songs from these playlists that are not in the own library yet, most frequent first (default 0)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Taste Overlap' },
-    async ({ playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, includeFavorites, samples, newSongs }, extra) => {
+    async (args, extra) => {
       const started = Date.now();
       const ctx = await getContext(extractToken(extra), started);
-      const exclude = new Set<string>();
-      for (const v of excludeOwnPlaylists ?? []) {
-        const t = v.trim();
-        if (t) {
-          exclude.add(t);
-          exclude.add(t.toLowerCase());
-        }
-      }
-      const index = await buildLibraryIndex(ctx, started + 15000, includeFavorites ?? true, exclude);
-      const pids = dedupe(playlistIds);
-      const info = await playlistsByIds(ctx, pids, started + 20000);
-      const lists = new Map<string, { ids: string[]; complete: boolean; error?: string }>();
-      await mapLimit(pids, 3, async (pid) => {
-        if (Date.now() > started + 36000) {
-          lists.set(pid, { ids: [], complete: false, error: 'noch nicht gelesen (Zeitbudget)' });
-          return;
-        }
-        lists.set(pid, await foreignItemIds(ctx, info.list.get(pid), pid));
-      });
-      const allIds = dedupe(pids.reduce<string[]>((acc, pid) => acc.concat(lists.get(pid)?.ids ?? []), []));
-      const details = await getTrackDetails(ctx, allIds, started + 48000);
-
-      // gleiche ID, gleiche ISRC oder gleicher Titel + Interpret = ein Song
-      interface Group {
-        ids: string[];
-        owned: string | null;
-        lists: Set<string>;
-        first: number;
-      }
-      const alias = new Map<string, number>();
-      const groups: Group[] = [];
-      const aliasesOf = (id: string): string[] => {
-        const meta = details.map.get(id);
-        const keys = [`id:${id}`];
-        if (meta?.isrc) keys.push(`isrc:${meta.isrc}`);
-        if (meta) for (const k of songKeys(meta)) keys.push(`song:${k}`);
-        return keys;
-      };
-      const groupOf = new Map<string, number>();
-      for (const pid of pids) {
-        for (const id of lists.get(pid)?.ids ?? []) {
-          const meta = details.map.get(id);
-          const ownedById = index.ids.get(id);
-          if (!meta && !ownedById) continue; // nicht verfügbar → nicht vergleichbar
-          let g = groupOf.get(id);
-          if (g === undefined) {
-            const keys = aliasesOf(id);
-            g = -1;
-            for (const k of keys) {
-              const v = alias.get(k);
-              if (v !== undefined) {
-                g = v;
-                break;
-              }
-            }
-            if (g < 0) {
-              g = groups.length;
-              groups.push({ ids: [], owned: null, lists: new Set(), first: groups.length });
-            }
-            for (const k of keys) if (!alias.has(k)) alias.set(k, g);
-            groupOf.set(id, g);
-            groups[g].ids.push(id);
-            if (!groups[g].owned) groups[g].owned = ownedWhere(index, id, meta);
-          }
-          groups[g].lists.add(pid);
-        }
-      }
-
-      const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
-      const perList = pids.map((pid) => {
-        const entry = lists.get(pid);
-        const songs = new Set<number>();
-        for (const id of entry?.ids ?? []) {
-          const g = groupOf.get(id);
-          if (g !== undefined) songs.add(g);
-        }
-        let shared = 0;
-        songs.forEach((g) => {
-          if (groups[g].owned) shared++;
-        });
-        const p = info.list.get(pid);
-        return {
-          id: pid,
-          name: p?.name ?? null,
-          owner: p?.owners[0] ?? null,
-          tracks: entry?.ids.length ?? 0,
-          songs: songs.size,
-          shared,
-          share: pct(shared, songs.size),
-          complete: entry?.complete ?? false,
-          error: entry?.error,
-        };
-      });
-
-      const ownedGroups = groups.filter((g) => g.owned);
-      const label = (g: Group): string | null => {
-        for (const id of g.ids) {
-          const l = songLabel(details.map.get(id));
-          if (l) return l;
-        }
-        return null;
-      };
-      const byFrequency = (a: Group, b: Group) => b.lists.size - a.lists.size || a.first - b.first;
-
-      // Aufschlüsselung der gemeinsamen Songs nach eigenen Playlists (z. B. Genres)
-      let breakdown: Array<{ id: string; name: string; shared: number }> | undefined;
-      if (breakdownPlaylistIds && breakdownPlaylistIds.length > 0) {
-        breakdown = [];
-        for (const bid of dedupe(breakdownPlaylistIds)) {
-          const own = index.lists.get(bid);
-          if (!own) continue;
-          const idSet = new Set(own.ids);
-          const isrcSet = new Set(own.isrcs);
-          const keySet = new Set(own.keys);
-          let shared = 0;
-          for (const g of ownedGroups) {
-            const hit = g.ids.some((id) => {
-              if (idSet.has(id)) return true;
-              const meta = details.map.get(id);
-              if (meta?.isrc && isrcSet.has(meta.isrc)) return true;
-              return meta ? songKeys(meta).some((k) => keySet.has(k)) : false;
-            });
-            if (hit) shared++;
-          }
-          breakdown.push({ id: bid, name: own.name, shared });
-        }
-        breakdown.sort((a, b) => b.shared - a.shared);
-      }
-
-      const complete =
-        index.complete && details.complete && pids.every((pid) => lists.get(pid)?.complete === true);
-      return text({
-        complete,
-        library: librarySummary(index),
-        excluded: exclude.size > 0 ? Array.from(new Set(Array.from(exclude).map((v) => v.toLowerCase()))) : undefined,
-        total: { songs: groups.length, shared: ownedGroups.length, share: pct(ownedGroups.length, groups.length) },
-        playlists: perList,
-        breakdown,
-        samples: ownedGroups
-          .slice()
-          .sort(byFrequency)
-          .slice(0, samples ?? 10)
-          .map((g) => ({ song: label(g), where: g.owned, inPlaylists: g.lists.size })),
-        newSongs:
-          (newSongs ?? 0) > 0
-            ? groups
-                .filter((g) => !g.owned)
-                .sort(byFrequency)
-                .slice(0, newSongs)
-                .map((g) => ({ id: g.ids.find((id) => details.map.has(id)) ?? g.ids[0], song: label(g), inPlaylists: g.lists.size }))
-            : undefined,
-        api: { requests: ctx.requests, rateLimited: ctx.rateLimited, lookups: ctx.lookups },
-      });
+      return text(await tasteOverlapResult(ctx, started, args));
     },
   );
 }

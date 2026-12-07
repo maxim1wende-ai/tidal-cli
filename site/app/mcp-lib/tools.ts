@@ -19,6 +19,7 @@ import { createShareData } from '../../lib/cli/share';
 
 import { getTidalTokens, getAccessTokenUserId, saveTidalTokens } from './redis';
 import { refreshTidalToken } from './tidal-oauth';
+import { maximPlaylistOwners, maximPublicUser } from './maxim-tools';
 
 async function getClientAndCountry(bearerToken: string): Promise<{ client: any; countryCode: string }> {
   const userId = await getAccessTokenUserId(bearerToken);
@@ -71,13 +72,27 @@ function extractToken(extra: any): string {
 
 export function registerTools(server: McpServer) {
   // === Search ===
-  server.tool('tidal_search', 'Search Tidal for artists, albums, tracks, videos, or playlists', {
+  server.tool('tidal_search', 'Search Tidal for artists, albums, tracks, videos, or playlists (playlist results include type and owner user IDs)', {
     type: z.enum(['artist', 'album', 'track', 'video', 'playlist']).describe('Type of content to search'),
     query: z.string().describe('Search query'),
   }, { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Search Tidal' },
   async ({ type, query }, extra) => {
-    const { client, countryCode } = await getClientAndCountry(extractToken(extra));
-    return text(await searchData(type, query, client, countryCode));
+    const token = extractToken(extra);
+    const { client, countryCode } = await getClientAndCountry(token);
+    const results: any[] = await searchData(type, query, client, countryCode);
+    if (type === 'playlist' && results.length > 0) {
+      // Ersteller ergänzen – die Suche liefert sie nicht mit; Fehler hier dürfen die Suche nicht verhindern
+      try {
+        const owners = await maximPlaylistOwners(token, results.map((r) => String(r.id)));
+        for (const r of results) {
+          const o = owners.get(String(r.id));
+          if (o) r.extra = { ...(r.extra ?? {}), owners: o.owners, ownerName: o.ownerName };
+        }
+      } catch {
+        // ohne Ersteller weiter
+      }
+    }
+    return text(results);
   });
 
   server.tool('tidal_search_suggestions', 'Get search suggestions and direct hits for a query', {
@@ -407,10 +422,15 @@ export function registerTools(server: McpServer) {
   });
 
   // === User ===
-  server.tool('tidal_user_profile', 'Get your Tidal user profile', {},
+  server.tool('tidal_user_profile', 'Get your Tidal user profile, or with userId the public profile of another user (display name if available and the playlists Tidal shows to others)', {
+    userId: z.string().optional().describe('Another user\'s ID (omit for your own profile)'),
+    minItems: z.number().int().min(0).max(10000).optional().describe('With userId: leave out playlists with fewer tracks'),
+  },
   { readOnlyHint: true, destructiveHint: false, openWorldHint: false, title: 'User Profile' },
-  async (_args, extra) => {
-    const { client } = await getClientAndCountry(extractToken(extra));
+  async ({ userId, minItems }, extra) => {
+    const token = extractToken(extra);
+    if (userId && userId !== 'me') return text(await maximPublicUser(token, userId, minItems));
+    const { client } = await getClientAndCountry(token);
     return text(await getUserProfileData(client));
   });
 }
