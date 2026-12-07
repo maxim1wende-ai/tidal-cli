@@ -22,13 +22,14 @@ export async function searchData(type: SearchType, query: string, client: any, c
     playlist: 'playlists',
   };
 
-  const { data, error } = await client.GET('/searchResults/{id}', {
+  // Tidal hat /searchResults/{id} abgeschaltet (400 INVALID_RESOURCE_ID) – neu: /searchResults?filter[query]=…
+  const { data, error } = await client.GET('/searchResults' as any, {
     params: {
-      path: { id: query },
       query: {
+        'filter[query]': query,
         countryCode,
         include: [includeMap[type] as any],
-      },
+      } as any,
     },
   });
 
@@ -95,6 +96,8 @@ export async function searchData(type: SearchType, query: string, client: any, c
         extra: {
           numberOfItems: attrs?.numberOfItems,
           description: attrs?.description,
+          playlistType: attrs?.playlistType,
+          numberOfFollowers: attrs?.numberOfFollowers,
         },
       });
     }
@@ -148,10 +151,10 @@ export async function search(type: SearchType, query: string, json: boolean): Pr
 }
 
 export async function searchSuggestionsData(query: string, client: any, countryCode: string): Promise<SearchSuggestionsResult> {
-  const { data, error } = await client.GET('/searchSuggestions/{id}' as any, {
+  const { data, error } = await client.GET('/searchSuggestions' as any, {
     params: {
-      path: { id: query },
       query: {
+        'filter[query]': query,
         countryCode,
         include: ['directHits'] as any,
       } as any,
@@ -162,7 +165,9 @@ export async function searchSuggestionsData(query: string, client: any, countryC
     throw new Error(`Failed to get search suggestions — ${JSON.stringify(error)}`);
   }
 
-  const attrs = (data as any).data?.attributes ?? {};
+  // neue Schnittstelle liefert eine Sammlung mit genau einem Eintrag
+  const doc = (data as any).data;
+  const attrs = (Array.isArray(doc) ? doc[0] : doc)?.attributes ?? {};
   const suggestions = (attrs.suggestions ?? []).map((s: any) => s.query ?? s);
   const included = (data as any).included ?? [];
 

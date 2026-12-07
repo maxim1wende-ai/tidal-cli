@@ -8,6 +8,11 @@
 //   tidal_playlist_tracks      Inhalt einer Playlist mit Titel, Interpreten und ISRC
 //   tidal_mix_history_record   Songs eines Tagesmixes im Verlauf vermerken (danach 365 Tage gesperrt)
 //
+// Geschmacks-Zwillinge (andere Nutzer mit ähnlichem Geschmack finden):
+//   tidal_playlist_search      mehrere Playlist-Suchen auf einmal, mit Typ (USER/EDITORIAL …) und Ersteller
+//   tidal_user_playlists       Playlists anderer Nutzer (soweit Tidal sie zeigt) und – falls verfügbar – ihr Name
+//   tidal_taste_overlap        fremde Playlists mit der eigenen Bibliothek abgleichen (Anteil gemeinsamer Songs)
+//
 // "Gleicher Song" heißt: gleiche Track-ID, gleiche ISRC oder gleicher Titel + gleicher Interpret.
 // Beim Titel zählen Klammerzusätze, "feat."-Angaben und Versionshinweise ("- 2011 Remaster") nicht.
 // Zwischenspeicher und Verlauf liegen in Upstash Redis unter dem Präfix "mx:".
@@ -33,6 +38,7 @@ const HISTORY_TTL_S = 400 * 86400;
 const TRACK_TTL_S = 60 * 86400;
 const TRACK_MISSING_TTL_S = 60 * 86400;
 const LIST_TTL_S = 45 * 86400;
+const FOREIGN_LIST_TTL_S = 7 * 86400;
 const FAVORITES_REFRESH_DAYS = 7;
 const CALL_BUDGET_MS = 54000; // Vercel-Funktion läuft max. 60 s (siehe route.ts)
 const TRACK_BATCH = 20;
@@ -632,6 +638,8 @@ interface LibraryIndex {
   progress: string[]; // Stand der noch offenen Playlists (Diagnose)
   errors: string[]; // Fehlermeldungen der fehlgeschlagenen Playlists (Diagnose)
   complete: boolean;
+  // Inhalt je eigener Playlist (für Aufschlüsselungen, z. B. nach Genre-Playlists)
+  lists: Map<string, { name: string; ids: string[]; isrcs: string[]; keys: string[] }>;
 }
 
 function stringList(value: unknown): string[] | undefined {
@@ -757,10 +765,11 @@ async function listOwnPlaylists(ctx: Ctx): Promise<OwnPlaylist[]> {
   return out;
 }
 
-async function buildLibraryIndex(ctx: Ctx, until: number, includeFavorites: boolean): Promise<LibraryIndex> {
+// exclude: eigene Playlists (ID oder Name, Groß-/Kleinschreibung egal), die nicht als "eigen" zählen sollen
+async function buildLibraryIndex(ctx: Ctx, until: number, includeFavorites: boolean, exclude: Set<string> = new Set()): Promise<LibraryIndex> {
   const playlists = await listOwnPlaylists(ctx);
   const sources: ListSource[] = playlists
-    .filter((p) => !isMixName(p.name))
+    .filter((p) => !isMixName(p.name) && !exclude.has(p.id) && !exclude.has(p.name.trim().toLowerCase()))
     .map((p) => ({
       cacheKey: `mx:pl:${ctx.userId}:${p.id}`,
       path: PLAYLIST_ITEMS,
@@ -815,6 +824,7 @@ async function buildLibraryIndex(ctx: Ctx, until: number, includeFavorites: bool
     progress: [],
     errors: [],
     complete: true,
+    lists: new Map(),
   };
   const addAll = (target: Map<string, string>, values: string[] | undefined, label: string) => {
     if (!values) return;
@@ -833,6 +843,7 @@ async function buildLibraryIndex(ctx: Ctx, until: number, includeFavorites: bool
     } else {
       index.playlists++;
       index.listIds.set(src.id, dedupe((entry.ids ?? []).concat(workIds)));
+      index.lists.set(src.id, { name: src.name, ids: entry.ids ?? [], isrcs: entry.isrcs ?? [], keys: entry.keys ?? [] });
     }
     const current = entry.s === src.stamp && !entry.w;
     if (!current) {
@@ -933,6 +944,173 @@ interface OkCand {
   c: Cand;
   meta: TrackMeta;
   keys: string[];
+}
+
+// ---------- Geschmacks-Zwillinge: fremde Playlists finden und abgleichen ----------
+
+interface ForeignPlaylist {
+  id: string;
+  name: string;
+  items: number | null;
+  followers: number | null;
+  type: string | null; // USER, EDITORIAL, ARTIST, MIX
+  access: string | null; // PUBLIC, UNLISTED, PRIVATE
+  modified: string | null;
+  owners: string[];
+}
+
+function toForeignPlaylist(p: any): ForeignPlaylist {
+  const a = p?.attributes ?? {};
+  const owners: any[] = Array.isArray(p?.relationships?.owners?.data) ? p.relationships.owners.data : [];
+  return {
+    id: String(p?.id),
+    name: typeof a.name === 'string' ? a.name : 'Untitled',
+    items: typeof a.numberOfItems === 'number' ? a.numberOfItems : null,
+    followers: typeof a.numberOfFollowers === 'number' ? a.numberOfFollowers : null,
+    type: typeof a.playlistType === 'string' ? a.playlistType : null,
+    access: typeof a.accessType === 'string' ? a.accessType : null,
+    modified: typeof a.lastModifiedAt === 'string' ? a.lastModifiedAt : null,
+    owners: owners.map((o) => (o?.id != null ? String(o.id) : '')).filter((id) => id.length > 0),
+  };
+}
+
+// Anzeigename eines Nutzers – nie eine E-Mail-Adresse ausgeben
+function displayName(user: any): string | null {
+  const a = user?.attributes ?? {};
+  const clean = (v: unknown) => (typeof v === 'string' && v.trim() && !v.includes('@') ? v.trim() : '');
+  const full = [clean(a.firstName), clean(a.lastName)].filter((v) => v).join(' ');
+  return clean(a.username) || clean(a.name) || full || null;
+}
+
+// Playlists per ID nachladen (Name, Größe, Typ, Ersteller)
+async function playlistsByIds(ctx: Ctx, ids: string[], until: number): Promise<{ list: Map<string, ForeignPlaylist>; names: Map<string, string | null>; errors: string[] }> {
+  const list = new Map<string, ForeignPlaylist>();
+  const names = new Map<string, string | null>();
+  const errors: string[] = [];
+  for (const part of chunk(dedupe(ids), 20)) {
+    if (Date.now() > until) {
+      errors.push('Zeitbudget erschöpft – Rest nicht nachgeladen');
+      break;
+    }
+    let cursor: string | null = null;
+    for (let n = 0; n < 3; n++) {
+      const query: Record<string, unknown> = { countryCode: ctx.countryCode, 'filter[id]': part, include: ['owners'] };
+      if (cursor) query['page[cursor]'] = cursor;
+      try {
+        const body = await apiCall(ctx, 'GET', '/playlists', { query });
+        for (const p of Array.isArray(body?.data) ? body.data : []) {
+          if (p?.type === 'playlists' && p.id != null) list.set(String(p.id), toForeignPlaylist(p));
+        }
+        for (const inc of Array.isArray(body?.included) ? body.included : []) {
+          if (inc?.type === 'users' && inc.id != null) names.set(String(inc.id), displayName(inc));
+        }
+        const next = nextCursorOf(body);
+        if (!next || next === cursor) break;
+        cursor = next;
+      } catch (err) {
+        errors.push(errMsg(err).slice(0, 200));
+        break;
+      }
+    }
+  }
+  return { list, names, errors };
+}
+
+// eine Playlist-Suche (neue Tidal-Schnittstelle: /searchResults?filter[query]=…)
+async function searchPlaylists(ctx: Ctx, query: string, pages: number, until: number): Promise<{ ids: string[]; found: Map<string, ForeignPlaylist>; error?: string }> {
+  const found = new Map<string, ForeignPlaylist>();
+  const order: string[] = [];
+  const take = (included: any[], data: any[]) => {
+    for (const inc of included) {
+      if (inc?.type === 'playlists' && inc.id != null) found.set(String(inc.id), toForeignPlaylist(inc));
+    }
+    for (const d of data) {
+      if (d?.type === 'playlists' && d.id != null && !order.includes(String(d.id))) order.push(String(d.id));
+    }
+  };
+  let body: any;
+  try {
+    body = await apiCall(ctx, 'GET', '/searchResults', {
+      query: { 'filter[query]': query, countryCode: ctx.countryCode, include: ['playlists'] },
+    });
+  } catch (err) {
+    return { ids: [], found, error: errMsg(err).slice(0, 200) };
+  }
+  const doc = body?.data;
+  const res = Array.isArray(doc) ? doc[0] : doc;
+  const rel = res?.relationships?.playlists;
+  take(Array.isArray(body?.included) ? body.included : [], Array.isArray(rel?.data) ? rel.data : []);
+  let cursor: string | null =
+    typeof rel?.links?.meta?.nextCursor === 'string' && rel.links.meta.nextCursor ? rel.links.meta.nextCursor : extractCursor(rel?.links?.next);
+  const resId = res?.id != null ? String(res.id) : query;
+  for (let p = 1; p < pages && cursor; p++) {
+    if (Date.now() > until) break;
+    try {
+      const page = await getPage(ctx, '/searchResults/{id}/relationships/playlists', resId, { countryCode: ctx.countryCode, include: ['playlists'] }, cursor);
+      take(page.included, page.data);
+      if (!page.next || page.next === cursor) break;
+      cursor = page.next;
+    } catch {
+      break;
+    }
+  }
+  for (const id of found.keys()) if (!order.includes(id)) order.push(id);
+  return { ids: order, found };
+}
+
+// Playlists eines anderen Nutzers (Tidal liefert hier nur, was für andere sichtbar ist)
+async function userPlaylists(ctx: Ctx, userId: string, until: number): Promise<{ list: ForeignPlaylist[]; error?: string }> {
+  const list: ForeignPlaylist[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let n = 0; n < 30; n++) {
+    if (Date.now() > until) return { list, error: 'Zeitbudget erschöpft – Liste evtl. unvollständig' };
+    const query: Record<string, unknown> = { 'filter[owners.id]': [userId], countryCode: ctx.countryCode };
+    if (cursor) query['page[cursor]'] = cursor;
+    let body: any;
+    try {
+      body = await apiCall(ctx, 'GET', '/playlists', { query });
+    } catch (err) {
+      return { list, error: errMsg(err).slice(0, 200) };
+    }
+    const data: any[] = Array.isArray(body?.data) ? body.data : [];
+    for (const p of data) if (p?.type === 'playlists' && p.id != null) list.push(toForeignPlaylist(p));
+    const next = nextCursorOf(body);
+    if (!next || seen.has(next) || data.length === 0) break;
+    seen.add(next);
+    cursor = next;
+  }
+  return { list };
+}
+
+// Track-IDs einer fremden Playlist, zwischengespeichert bis sie sich ändert
+async function foreignItemIds(ctx: Ctx, playlist: ForeignPlaylist | undefined, id: string): Promise<{ ids: string[]; complete: boolean; error?: string }> {
+  const stamp = playlist ? `${playlist.modified ?? ''}|${playlist.items ?? ''}` : '';
+  const key = `mx:fp:${id}`;
+  try {
+    const cached = (await kv().get(key)) as { s?: string; ids?: unknown } | null;
+    if (cached && cached.s === stamp && stamp !== '' && Array.isArray(cached.ids)) return { ids: cached.ids.map(String), complete: true };
+  } catch {
+    // nur Zwischenspeicher
+  }
+  try {
+    const items = await collectItemIds(ctx, PLAYLIST_ITEMS, id);
+    if (items.complete) {
+      try {
+        await kv().set(key, { s: stamp, ids: items.ids }, { ex: FOREIGN_LIST_TTL_S });
+      } catch {
+        // nur Zwischenspeicher
+      }
+    }
+    return { ids: items.ids, complete: items.complete };
+  } catch (err) {
+    return { ids: [], complete: false, error: errMsg(err).slice(0, 200) };
+  }
+}
+
+function songLabel(meta: TrackMeta | undefined): string | null {
+  if (!meta) return null;
+  return meta.artists.length > 0 ? `${meta.title} – ${meta.artists.join(', ')}` : meta.title;
 }
 
 // ---------- Tools ----------
@@ -1416,6 +1594,316 @@ export function registerMaximTools(server: McpServer) {
         keys,
         date: isoDate(started),
         withoutDetails: ids.filter((id) => !details.map.has(id)).length,
+      });
+    },
+  );
+
+  // ---------- Geschmacks-Zwillinge ----------
+
+  server.tool(
+    'tidal_playlist_search',
+    'Search Tidal for playlists with several queries at once. Returns each playlist with type (USER, EDITORIAL, ARTIST, MIX), size, followers, owner user IDs (and the owner name if Tidal provides it) and which queries found it. With userOnly (default true) only playlists made by users are returned; "owners" counts the found playlists per user.',
+    {
+      queries: z.array(z.string().min(1)).min(1).max(20).describe('Search queries, e.g. artist names, song titles or genre words'),
+      pages: z.number().int().min(1).max(5).optional().describe('Result pages per query (default 1)'),
+      userOnly: z.boolean().optional().describe('Only playlists made by users (default true)'),
+      minItems: z.number().int().min(0).max(10000).optional().describe('Leave out playlists with fewer tracks (default 0)'),
+      limit: z.number().int().min(1).max(300).optional().describe('Max number of playlists returned (default 80)'),
+    },
+    { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Playlist Search' },
+    async ({ queries, pages, userOnly, minItems, limit }, extra) => {
+      const started = Date.now();
+      const ctx = await getContext(extractToken(extra), started);
+      const found = new Map<string, ForeignPlaylist>();
+      const hits = new Map<string, string[]>();
+      const errors: string[] = [];
+      const searched: string[] = [];
+      const skipped: string[] = [];
+      await mapLimit(dedupe(queries), 3, async (q) => {
+        if (Date.now() > started + 34000) {
+          skipped.push(q);
+          return;
+        }
+        const r = await searchPlaylists(ctx, q, pages ?? 1, started + 36000);
+        if (r.error) errors.push(`${q}: ${r.error}`);
+        else searched.push(q);
+        for (const id of r.ids) {
+          const p = r.found.get(id);
+          if (!p) continue;
+          if (!found.has(id)) found.set(id, p);
+          hits.set(id, (hits.get(id) ?? []).concat(q));
+        }
+      });
+      // Ersteller und fehlende Angaben nachladen (die Suche liefert sie meist nicht mit)
+      const need = Array.from(found.values())
+        .filter((p) => p.owners.length === 0 || p.type === null)
+        .map((p) => p.id);
+      const info = await playlistsByIds(ctx, need, started + 50000);
+      info.list.forEach((p, id) => {
+        const old = found.get(id);
+        found.set(id, { ...p, name: p.name !== 'Untitled' ? p.name : (old?.name ?? p.name) });
+      });
+      errors.push(...info.errors);
+
+      let list = Array.from(found.values());
+      if (userOnly ?? true) list = list.filter((p) => p.type === 'USER' || p.type === null);
+      if (minItems) list = list.filter((p) => (p.items ?? 0) >= minItems);
+      list.sort((a, b) => (hits.get(b.id)?.length ?? 0) - (hits.get(a.id)?.length ?? 0) || (b.items ?? 0) - (a.items ?? 0));
+      const owners = new Map<string, { playlists: number; tracks: number }>();
+      for (const p of list) {
+        for (const o of p.owners) {
+          const e = owners.get(o) ?? { playlists: 0, tracks: 0 };
+          e.playlists++;
+          e.tracks += p.items ?? 0;
+          owners.set(o, e);
+        }
+      }
+      return text({
+        searched,
+        skipped: skipped.length > 0 ? skipped : undefined,
+        errors: errors.length > 0 ? errors.slice(0, 10) : undefined,
+        found: found.size,
+        matching: list.length,
+        playlists: list.slice(0, limit ?? 80).map((p) => ({
+          id: p.id,
+          name: p.name,
+          items: p.items,
+          followers: p.followers,
+          type: p.type,
+          access: p.access,
+          owners: p.owners,
+          ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null,
+          queries: hits.get(p.id) ?? [],
+        })),
+        owners: Array.from(owners.entries())
+          .sort((a, b) => b[1].playlists - a[1].playlists || b[1].tracks - a[1].tracks)
+          .slice(0, 60)
+          .map(([id, e]) => ({ id, name: info.names.get(id) ?? null, ...e })),
+        api: { requests: ctx.requests, rateLimited: ctx.rateLimited },
+      });
+    },
+  );
+
+  server.tool(
+    'tidal_user_playlists',
+    "List the playlists of other Tidal users (as far as Tidal shows them to others) with size, followers, type, access and last change, and try to get each user's display name.",
+    {
+      userIds: z.array(z.string().min(1)).min(1).max(10).describe('Tidal user IDs, e.g. owners from tidal_playlist_search'),
+      minItems: z.number().int().min(0).max(10000).optional().describe('Leave out playlists with fewer tracks (default 0)'),
+      publicOnly: z.boolean().optional().describe('Only PUBLIC playlists (default true)'),
+    },
+    { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'User Playlists' },
+    async ({ userIds, minItems, publicOnly }, extra) => {
+      const started = Date.now();
+      const ctx = await getContext(extractToken(extra), started);
+      const ids = dedupe(userIds);
+      const results = new Map<string, Record<string, unknown>>();
+      await mapLimit(ids, 2, async (uid) => {
+        let name: string | null = null;
+        let nameError: string | undefined;
+        try {
+          const body = await apiCall(ctx, 'GET', '/users/{id}', { path: { id: uid } });
+          const doc = body?.data;
+          name = displayName(Array.isArray(doc) ? doc[0] : doc);
+        } catch (err) {
+          nameError = errMsg(err).slice(0, 160);
+        }
+        const r = await userPlaylists(ctx, uid, started + 48000);
+        let list = r.list;
+        if (publicOnly ?? true) list = list.filter((p) => p.access === 'PUBLIC' || p.access === null);
+        if (minItems) list = list.filter((p) => (p.items ?? 0) >= minItems);
+        results.set(uid, {
+          userId: uid,
+          name,
+          nameError,
+          error: r.error,
+          count: list.length,
+          tracks: list.reduce((sum, p) => sum + (p.items ?? 0), 0),
+          playlists: list.map((p) => ({
+            id: p.id,
+            name: p.name,
+            items: p.items,
+            followers: p.followers,
+            type: p.type,
+            access: p.access,
+            modified: p.modified ? p.modified.slice(0, 10) : null,
+          })),
+        });
+      });
+      return text({
+        users: ids.map((uid) => results.get(uid) ?? { userId: uid, error: 'nicht abgefragt (Zeitbudget)' }),
+        api: { requests: ctx.requests, rateLimited: ctx.rateLimited },
+      });
+    },
+  );
+
+  server.tool(
+    'tidal_taste_overlap',
+    'Compare foreign playlists (e.g. all public playlists of another user) with the own library: all own playlists except "Tagesmix ·" ones and the excluded ones, plus the favorites. Other versions of a song count as the same song (same ISRC or same title + artist). Returns per playlist and in total how many songs are shared and their share, optionally a breakdown of the shared songs by own playlists (e.g. genre playlists), examples, and songs not in the library yet (for discovery). If complete is false, call again with the same arguments – progress is cached.',
+    {
+      playlistIds: z.array(z.string().min(1)).min(1).max(60).describe('Foreign playlist IDs to compare'),
+      excludeOwnPlaylists: z.array(z.string()).max(50).optional().describe('Own playlists (ID or name) that should not count as own taste'),
+      breakdownPlaylistIds: z.array(z.string()).max(60).optional().describe('Own playlists (e.g. genre playlists) to break the shared songs down by'),
+      includeFavorites: z.boolean().optional().describe('Count favorited tracks as own (default true)'),
+      samples: z.number().int().min(0).max(40).optional().describe('Examples of shared songs (default 10)'),
+      newSongs: z.number().int().min(0).max(300).optional().describe('Songs from these playlists that are not in the own library yet, most frequent first (default 0)'),
+    },
+    { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Taste Overlap' },
+    async ({ playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, includeFavorites, samples, newSongs }, extra) => {
+      const started = Date.now();
+      const ctx = await getContext(extractToken(extra), started);
+      const exclude = new Set<string>();
+      for (const v of excludeOwnPlaylists ?? []) {
+        const t = v.trim();
+        if (t) {
+          exclude.add(t);
+          exclude.add(t.toLowerCase());
+        }
+      }
+      const index = await buildLibraryIndex(ctx, started + 15000, includeFavorites ?? true, exclude);
+      const pids = dedupe(playlistIds);
+      const info = await playlistsByIds(ctx, pids, started + 20000);
+      const lists = new Map<string, { ids: string[]; complete: boolean; error?: string }>();
+      await mapLimit(pids, 3, async (pid) => {
+        if (Date.now() > started + 36000) {
+          lists.set(pid, { ids: [], complete: false, error: 'noch nicht gelesen (Zeitbudget)' });
+          return;
+        }
+        lists.set(pid, await foreignItemIds(ctx, info.list.get(pid), pid));
+      });
+      const allIds = dedupe(pids.reduce<string[]>((acc, pid) => acc.concat(lists.get(pid)?.ids ?? []), []));
+      const details = await getTrackDetails(ctx, allIds, started + 48000);
+
+      // gleiche ID, gleiche ISRC oder gleicher Titel + Interpret = ein Song
+      interface Group {
+        ids: string[];
+        owned: string | null;
+        lists: Set<string>;
+        first: number;
+      }
+      const alias = new Map<string, number>();
+      const groups: Group[] = [];
+      const aliasesOf = (id: string): string[] => {
+        const meta = details.map.get(id);
+        const keys = [`id:${id}`];
+        if (meta?.isrc) keys.push(`isrc:${meta.isrc}`);
+        if (meta) for (const k of songKeys(meta)) keys.push(`song:${k}`);
+        return keys;
+      };
+      const groupOf = new Map<string, number>();
+      for (const pid of pids) {
+        for (const id of lists.get(pid)?.ids ?? []) {
+          const meta = details.map.get(id);
+          const ownedById = index.ids.get(id);
+          if (!meta && !ownedById) continue; // nicht verfügbar → nicht vergleichbar
+          let g = groupOf.get(id);
+          if (g === undefined) {
+            const keys = aliasesOf(id);
+            g = -1;
+            for (const k of keys) {
+              const v = alias.get(k);
+              if (v !== undefined) {
+                g = v;
+                break;
+              }
+            }
+            if (g < 0) {
+              g = groups.length;
+              groups.push({ ids: [], owned: null, lists: new Set(), first: groups.length });
+            }
+            for (const k of keys) if (!alias.has(k)) alias.set(k, g);
+            groupOf.set(id, g);
+            groups[g].ids.push(id);
+            if (!groups[g].owned) groups[g].owned = ownedWhere(index, id, meta);
+          }
+          groups[g].lists.add(pid);
+        }
+      }
+
+      const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
+      const perList = pids.map((pid) => {
+        const entry = lists.get(pid);
+        const songs = new Set<number>();
+        for (const id of entry?.ids ?? []) {
+          const g = groupOf.get(id);
+          if (g !== undefined) songs.add(g);
+        }
+        let shared = 0;
+        songs.forEach((g) => {
+          if (groups[g].owned) shared++;
+        });
+        const p = info.list.get(pid);
+        return {
+          id: pid,
+          name: p?.name ?? null,
+          owner: p?.owners[0] ?? null,
+          tracks: entry?.ids.length ?? 0,
+          songs: songs.size,
+          shared,
+          share: pct(shared, songs.size),
+          complete: entry?.complete ?? false,
+          error: entry?.error,
+        };
+      });
+
+      const ownedGroups = groups.filter((g) => g.owned);
+      const label = (g: Group): string | null => {
+        for (const id of g.ids) {
+          const l = songLabel(details.map.get(id));
+          if (l) return l;
+        }
+        return null;
+      };
+      const byFrequency = (a: Group, b: Group) => b.lists.size - a.lists.size || a.first - b.first;
+
+      // Aufschlüsselung der gemeinsamen Songs nach eigenen Playlists (z. B. Genres)
+      let breakdown: Array<{ id: string; name: string; shared: number }> | undefined;
+      if (breakdownPlaylistIds && breakdownPlaylistIds.length > 0) {
+        breakdown = [];
+        for (const bid of dedupe(breakdownPlaylistIds)) {
+          const own = index.lists.get(bid);
+          if (!own) continue;
+          const idSet = new Set(own.ids);
+          const isrcSet = new Set(own.isrcs);
+          const keySet = new Set(own.keys);
+          let shared = 0;
+          for (const g of ownedGroups) {
+            const hit = g.ids.some((id) => {
+              if (idSet.has(id)) return true;
+              const meta = details.map.get(id);
+              if (meta?.isrc && isrcSet.has(meta.isrc)) return true;
+              return meta ? songKeys(meta).some((k) => keySet.has(k)) : false;
+            });
+            if (hit) shared++;
+          }
+          breakdown.push({ id: bid, name: own.name, shared });
+        }
+        breakdown.sort((a, b) => b.shared - a.shared);
+      }
+
+      const complete =
+        index.complete && details.complete && pids.every((pid) => lists.get(pid)?.complete === true);
+      return text({
+        complete,
+        library: librarySummary(index),
+        excluded: exclude.size > 0 ? Array.from(new Set(Array.from(exclude).map((v) => v.toLowerCase()))) : undefined,
+        total: { songs: groups.length, shared: ownedGroups.length, share: pct(ownedGroups.length, groups.length) },
+        playlists: perList,
+        breakdown,
+        samples: ownedGroups
+          .slice()
+          .sort(byFrequency)
+          .slice(0, samples ?? 10)
+          .map((g) => ({ song: label(g), where: g.owned, inPlaylists: g.lists.size })),
+        newSongs:
+          (newSongs ?? 0) > 0
+            ? groups
+                .filter((g) => !g.owned)
+                .sort(byFrequency)
+                .slice(0, newSongs)
+                .map((g) => ({ id: g.ids.find((id) => details.map.has(id)) ?? g.ids[0], song: label(g), inPlaylists: g.lists.size }))
+            : undefined,
+        api: { requests: ctx.requests, rateLimited: ctx.rateLimited, lookups: ctx.lookups },
       });
     },
   );

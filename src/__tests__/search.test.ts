@@ -189,6 +189,16 @@ describe('search', () => {
 
       expect(output.some((l) => l.includes('[p1] Chill Vibes'))).toBe(true);
     });
+
+    it('uses the collection endpoint with filter[query] (Tidal retired /searchResults/{id})', async () => {
+      mockClient.GET.mockResolvedValue({ data: { data: [{ id: 'chill', type: 'searchResults' }], included: [] } });
+
+      await search('playlist', 'chill', true);
+
+      expect(mockClient.GET).toHaveBeenCalledWith('/searchResults', {
+        params: { query: { 'filter[query]': 'chill', countryCode: 'US', include: ['playlists'] } },
+      });
+    });
   });
 
   describe('empty results', () => {

@@ -25,10 +25,11 @@ async function searchData(type, query, client, countryCode) {
         video: 'videos',
         playlist: 'playlists',
     };
-    const { data, error } = await client.GET('/searchResults/{id}', {
+    // Tidal hat /searchResults/{id} abgeschaltet (400 INVALID_RESOURCE_ID) – neu: /searchResults?filter[query]=…
+    const { data, error } = await client.GET('/searchResults', {
         params: {
-            path: { id: query },
             query: {
+                'filter[query]': query,
                 countryCode,
                 include: [includeMap[type]],
             },
@@ -99,6 +100,8 @@ async function searchData(type, query, client, countryCode) {
                 extra: {
                     numberOfItems: attrs?.numberOfItems,
                     description: attrs?.description,
+                    playlistType: attrs?.playlistType,
+                    numberOfFollowers: attrs?.numberOfFollowers,
                 },
             });
         }
@@ -145,10 +148,10 @@ async function search(type, query, json) {
     }
 }
 async function searchSuggestionsData(query, client, countryCode) {
-    const { data, error } = await client.GET('/searchSuggestions/{id}', {
+    const { data, error } = await client.GET('/searchSuggestions', {
         params: {
-            path: { id: query },
             query: {
+                'filter[query]': query,
                 countryCode,
                 include: ['directHits'],
             },
@@ -157,7 +160,9 @@ async function searchSuggestionsData(query, client, countryCode) {
     if (error || !data) {
         throw new Error(`Failed to get search suggestions — ${JSON.stringify(error)}`);
     }
-    const attrs = data.data?.attributes ?? {};
+    // neue Schnittstelle liefert eine Sammlung mit genau einem Eintrag
+    const doc = data.data;
+    const attrs = (Array.isArray(doc) ? doc[0] : doc)?.attributes ?? {};
     const suggestions = (attrs.suggestions ?? []).map((s) => s.query ?? s);
     const included = data.included ?? [];
     const directHits = included.map((item) => {
