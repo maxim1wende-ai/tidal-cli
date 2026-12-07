@@ -1406,13 +1406,30 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     if (!info.list.has(id)) info.list.set(id, p);
   });
   const lists = new Map<string, { ids: string[]; complete: boolean; error?: string }>();
-  await mapLimit(pids, 3, async (pid) => {
-    if (Date.now() > started + 36000) {
-      lists.set(pid, { ids: [], complete: false, error: 'noch nicht gelesen (Zeitbudget)' });
-      return;
+  // fertig gelesene Playlists immer aus dem Zwischenspeicher nehmen (auch wenn das Zeitbudget knapp ist)
+  const cachedLists = await mgetChunked<{ s?: string; ids?: unknown; done?: unknown }>(
+    pids.map((pid) => `mx:fp:${pid}`),
+    50,
+  );
+  pids.forEach((pid, i) => {
+    const c = cachedLists[i];
+    const p = info.list.get(pid);
+    const stamp = p ? `${p.modified ?? ''}|${p.items ?? ''}` : '';
+    if (c && typeof c === 'object' && c.s === stamp && stamp !== '' && Array.isArray(c.ids) && c.done !== false) {
+      lists.set(pid, { ids: c.ids.map(String), complete: true });
     }
-    lists.set(pid, await foreignItemIds(ctx, info.list.get(pid), pid));
   });
+  await mapLimit(
+    pids.filter((pid) => !lists.has(pid)),
+    3,
+    async (pid) => {
+      if (Date.now() > started + 36000) {
+        lists.set(pid, { ids: [], complete: false, error: 'noch nicht gelesen (Zeitbudget)' });
+        return;
+      }
+      lists.set(pid, await foreignItemIds(ctx, info.list.get(pid), pid));
+    },
+  );
   const allIds = dedupe(pids.reduce<string[]>((acc, pid) => acc.concat(lists.get(pid)?.ids ?? []), []));
   const details = await getTrackDetails(ctx, allIds, started + 48000);
 
