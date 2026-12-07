@@ -19,7 +19,7 @@ import { createShareData } from '../../lib/cli/share';
 
 import { getTidalTokens, getAccessTokenUserId, saveTidalTokens } from './redis';
 import { refreshTidalToken } from './tidal-oauth';
-import { maximPlaylistOwners, maximPublicUser } from './maxim-tools';
+import { maximPublicUser } from './maxim-tools';
 
 async function getClientAndCountry(bearerToken: string): Promise<{ client: any; countryCode: string }> {
   const userId = await getAccessTokenUserId(bearerToken);
@@ -72,27 +72,13 @@ function extractToken(extra: any): string {
 
 export function registerTools(server: McpServer) {
   // === Search ===
-  server.tool('tidal_search', 'Search Tidal for artists, albums, tracks, videos, or playlists (playlist results include type and owner user IDs)', {
+  server.tool('tidal_search', 'Search Tidal for artists, albums, tracks, videos, or playlists (playlist results include type USER/EDITORIAL/ARTIST/MIX and followers)', {
     type: z.enum(['artist', 'album', 'track', 'video', 'playlist']).describe('Type of content to search'),
     query: z.string().describe('Search query'),
   }, { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Search Tidal' },
   async ({ type, query }, extra) => {
-    const token = extractToken(extra);
-    const { client, countryCode } = await getClientAndCountry(token);
-    const results: any[] = await searchData(type, query, client, countryCode);
-    if (type === 'playlist' && results.length > 0) {
-      // Ersteller ergänzen – die Suche liefert sie nicht mit; Fehler hier dürfen die Suche nicht verhindern
-      try {
-        const owners = await maximPlaylistOwners(token, results.map((r) => String(r.id)));
-        for (const r of results) {
-          const o = owners.get(String(r.id));
-          if (o) r.extra = { ...(r.extra ?? {}), owners: o.owners, ownerName: o.ownerName, ownerError: o.ownerError };
-        }
-      } catch {
-        // ohne Ersteller weiter
-      }
-    }
-    return text(results);
+    const { client, countryCode } = await getClientAndCountry(extractToken(extra));
+    return text(await searchData(type, query, client, countryCode));
   });
 
   server.tool('tidal_search_suggestions', 'Get search suggestions and direct hits for a query', {

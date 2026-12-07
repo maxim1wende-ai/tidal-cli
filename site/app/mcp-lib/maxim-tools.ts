@@ -9,9 +9,13 @@
 //   tidal_mix_history_record   Songs eines Tagesmixes im Verlauf vermerken (danach 365 Tage gesperrt)
 //
 // Geschmacks-Zwillinge (andere Nutzer mit ähnlichem Geschmack finden):
-//   tidal_playlist_search      mehrere Playlist-Suchen auf einmal, mit Typ (USER/EDITORIAL …) und Ersteller
-//   tidal_user_playlists       Playlists anderer Nutzer (soweit Tidal sie zeigt) und – falls verfügbar – ihr Name
-//   tidal_taste_overlap        fremde Playlists mit der eigenen Bibliothek abgleichen (Anteil gemeinsamer Songs)
+//   tidal_playlist_search      mehrere Playlist-Suchen auf einmal, mit Typ (USER/EDITORIAL …) und Größe
+//   tidal_user_playlists       öffentliche Playlists eines Nutzers zu seiner User-ID
+//   tidal_taste_overlap        fremde Playlists (oder per Suche gefundene) mit der eigenen Bibliothek abgleichen
+// Dieselben Funktionen gibt es über tidal_library_check (playlistIds/searchQueries) und
+// tidal_user_profile (userId) – für Clients, die die Tool-Liste zwischenspeichern.
+// Tidal verrät bei fremden Playlists keine Ersteller (owners leer, /users/{id} → 404);
+// Namen sieht man nur in der Tidal-App.
 //
 // "Gleicher Song" heißt: gleiche Track-ID, gleiche ISRC oder gleicher Titel + gleicher Interpret.
 // Beim Titel zählen Klammerzusätze, "feat."-Angaben und Versionshinweise ("- 2011 Remaster") nicht.
@@ -1008,11 +1012,10 @@ async function playlistsByIds(
   ctx: Ctx,
   ids: string[],
   until: number,
-): Promise<{ list: Map<string, ForeignPlaylist>; names: Map<string, string | null>; errors: string[]; ownerErrors: Map<string, string> }> {
+): Promise<{ list: Map<string, ForeignPlaylist>; names: Map<string, string | null>; errors: string[] }> {
   const list = new Map<string, ForeignPlaylist>();
   const names = new Map<string, string | null>();
   const errors: string[] = [];
-  const ownerErrors = new Map<string, string>();
   for (const part of chunk(dedupe(ids), 20)) {
     if (Date.now() > until) {
       errors.push('Zeitbudget erschöpft – Rest nicht nachgeladen');
@@ -1039,27 +1042,8 @@ async function playlistsByIds(
       }
     }
   }
-  // Ersteller fehlen bei fremden Playlists oft in der Sammelabfrage → einzeln über die Beziehung nachfragen
-  const missing = Array.from(list.values()).filter((p) => p.owners.length === 0 && p.type !== 'EDITORIAL');
-  await mapLimit(missing, 3, async (p) => {
-    if (Date.now() > until) return;
-    try {
-      const body = await apiCall(ctx, 'GET', '/playlists/{id}/relationships/owners', {
-        path: { id: p.id },
-        query: { countryCode: ctx.countryCode, include: ['owners'] },
-      });
-      const data: any[] = Array.isArray(body?.data) ? body.data : [];
-      const owners = data.map((d) => (d?.id != null ? String(d.id) : '')).filter((id) => id.length > 0);
-      if (owners.length > 0) list.set(p.id, { ...p, owners });
-      for (const inc of Array.isArray(body?.included) ? body.included : []) {
-        if (inc?.type === 'users' && inc.id != null) names.set(String(inc.id), displayName(inc));
-      }
-      if (owners.length === 0) ownerErrors.set(p.id, `keine Ersteller (Antwort: ${JSON.stringify(body).slice(0, 200)})`);
-    } catch (err) {
-      ownerErrors.set(p.id, errMsg(err).slice(0, 200));
-    }
-  });
-  return { list, names, errors, ownerErrors };
+  // Hinweis: Bei fremden Playlists liefert Tidal keine Ersteller (owners leer, /relationships/owners → 404).
+  return { list, names, errors };
 }
 
 // eine Playlist-Suche (neue Tidal-Schnittstelle: /searchResults?filter[query]=…)
@@ -1271,12 +1255,19 @@ async function userPlaylistsResult(ctx: Ctx, started: number, uid: string, minIt
 }
 
 interface OverlapArgs {
-  playlistIds: string[];
+  playlistIds?: string[];
   excludeOwnPlaylists?: string[];
   breakdownPlaylistIds?: string[];
   includeFavorites?: boolean;
   samples?: number;
   newSongs?: number;
+  // Entdecken: Nutzer-Playlists per Suche finden und gleich mit abgleichen
+  searchQueries?: string[];
+  searchPages?: number;
+  minItems?: number;
+  // Rangliste: Playlists nach Anteil sortieren (mit Mindestzahl gemeinsamer Songs) und kürzen
+  top?: number;
+  minShared?: number;
 }
 
 async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs): Promise<Record<string, unknown>> {
@@ -1289,8 +1280,54 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     }
   }
   const index = await buildLibraryIndex(ctx, started + 15000, args.includeFavorites ?? true, exclude);
-  const pids = dedupe(args.playlistIds);
-  const info = await playlistsByIds(ctx, pids, started + 20000);
+  let pids = dedupe(args.playlistIds ?? []);
+  const explicitIds = new Set(pids);
+
+  // Entdecken: Nutzer-Playlists per Suche finden (eigene Playlists ausgenommen)
+  const fromSearch = new Map<string, ForeignPlaylist>();
+  let search: Record<string, unknown> | undefined;
+  if (args.searchQueries && args.searchQueries.length > 0) {
+    const hits = new Map<string, number>();
+    const errors: string[] = [];
+    const skipped: string[] = [];
+    await mapLimit(dedupe(args.searchQueries), 3, async (q) => {
+      if (Date.now() > started + 14000) {
+        skipped.push(q);
+        return;
+      }
+      const r = await searchPlaylists(ctx, q, args.searchPages ?? 1, started + 16000);
+      if (r.error) errors.push(`${q}: ${r.error}`);
+      for (const id of r.ids) {
+        const p = r.found.get(id);
+        if (!p) continue;
+        fromSearch.set(id, p);
+        hits.set(id, (hits.get(id) ?? 0) + 1);
+      }
+    });
+    const minItems = args.minItems ?? 20;
+    const candidates = Array.from(fromSearch.values())
+      .filter((p) => p.type === 'USER' && !index.lists.has(p.id) && !explicitIds.has(p.id))
+      .filter((p) => (p.items ?? 0) >= minItems && (p.items ?? 0) <= 3000)
+      .sort((a, b) => (hits.get(b.id) ?? 0) - (hits.get(a.id) ?? 0) || (b.items ?? 0) - (a.items ?? 0));
+    const room = Math.max(0, 60 - pids.length);
+    pids = dedupe(pids.concat(candidates.slice(0, room).map((p) => p.id)));
+    search = {
+      found: fromSearch.size,
+      candidates: candidates.length,
+      compared: Math.min(room, candidates.length),
+      skipped: skipped.length > 0 ? skipped : undefined,
+      errors: errors.length > 0 ? errors.slice(0, 6) : undefined,
+    };
+  }
+
+  const info = await playlistsByIds(
+    ctx,
+    pids.filter((pid) => !fromSearch.has(pid)),
+    started + 20000,
+  );
+  fromSearch.forEach((p, id) => {
+    if (!info.list.has(id)) info.list.set(id, p);
+  });
   const lists = new Map<string, { ids: string[]; complete: boolean; error?: string }>();
   await mapLimit(pids, 3, async (pid) => {
     if (Date.now() > started + 36000) {
@@ -1358,7 +1395,7 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     return {
       id: pid,
       name: p?.name ?? null,
-      owner: p?.owners[0] ?? null,
+      followers: p?.followers ?? null,
       tracks: entry?.ids.length ?? 0,
       songs: songs.size,
       shared,
@@ -1404,12 +1441,21 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
   }
 
   const complete = index.complete && details.complete && pids.every((pid) => lists.get(pid)?.complete === true);
+  let ranked = perList;
+  if (args.top || args.minShared) {
+    ranked = perList
+      .filter((p) => p.shared >= (args.minShared ?? 1))
+      .sort((a, b) => b.share - a.share || b.shared - a.shared)
+      .slice(0, args.top ?? perList.length);
+  }
   return {
     complete,
     library: librarySummary(index),
     excluded: exclude.size > 0 ? Array.from(new Set(Array.from(exclude).map((v) => v.toLowerCase()))) : undefined,
+    search,
     total: { songs: groups.length, shared: ownedGroups.length, share: pct(ownedGroups.length, groups.length) },
-    playlists: perList,
+    incomplete: complete ? undefined : perList.filter((p) => !p.complete).length,
+    playlists: ranked,
     breakdown,
     samples: ownedGroups
       .slice()
@@ -1428,25 +1474,7 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
   };
 }
 
-// Für tools.ts: Ersteller zu Playlist-Suchtreffern und öffentliche Profile anderer Nutzer
-export async function maximPlaylistOwners(
-  bearerToken: string,
-  ids: string[],
-): Promise<Map<string, { owners: string[]; ownerName: string | null; ownerError?: string }>> {
-  const started = Date.now();
-  const ctx = await getContext(bearerToken, started);
-  const info = await playlistsByIds(ctx, ids, started + 25000);
-  const out = new Map<string, { owners: string[]; ownerName: string | null; ownerError?: string }>();
-  info.list.forEach((p, id) => {
-    out.set(id, {
-      owners: p.owners,
-      ownerName: p.owners.length > 0 ? (info.names.get(p.owners[0]) ?? null) : null,
-      ownerError: p.owners.length === 0 ? info.ownerErrors.get(id) : undefined,
-    });
-  });
-  return out;
-}
-
+// Für tools.ts: öffentliches Profil (sichtbare Playlists) eines anderen Nutzers
 export async function maximPublicUser(bearerToken: string, userId: string, minItems?: number, publicOnly?: boolean): Promise<Record<string, unknown>> {
   const started = Date.now();
   const ctx = await getContext(bearerToken, started);
@@ -1662,7 +1690,7 @@ export function registerMaximTools(server: McpServer) {
 
   server.tool(
     'tidal_library_check',
-    'Check track IDs against ALL own playlists (except "Tagesmix ·" ones), the favorites and the Tagesmix history (default 365 days). Other versions of the same song count as owned (same ISRC or same title + artist). Returns ok and blocked tracks with the reason. If libraryComplete is false, simply call again. With playlistIds, whole foreign playlists are compared instead (same result as tidal_taste_overlap; trackIds are then ignored).',
+    'Check track IDs against ALL own playlists (except "Tagesmix ·" ones), the favorites and the Tagesmix history (default 365 days). Other versions of the same song count as owned (same ISRC or same title + artist). Returns ok and blocked tracks with the reason. If libraryComplete is false, simply call again. With playlistIds and/or searchQueries, whole foreign playlists are compared instead (same result as tidal_taste_overlap; trackIds are then ignored).',
     {
       trackIds: z.array(z.string()).min(1).max(300).describe('Tidal track IDs to check'),
       windowDays: z.number().int().min(0).max(3650).optional().describe('History window in days (default 365)'),
@@ -1672,14 +1700,34 @@ export function registerMaximTools(server: McpServer) {
       breakdownPlaylistIds: flexList(60).optional().describe('With playlistIds: own playlists to break the shared songs down by'),
       samples: flexInt(0, 40).optional().describe('With playlistIds: examples of shared songs (default 10)'),
       newSongs: flexInt(0, 300).optional().describe('With playlistIds: songs not in the library yet (default 0)'),
+      searchQueries: flexList(20).optional().describe('Find user playlists by these searches and compare them too (see tidal_taste_overlap)'),
+      searchPages: flexInt(1, 5).optional().describe('With searchQueries: result pages per query (default 1)'),
+      minItems: flexInt(0, 10000).optional().describe('With searchQueries: only playlists with at least this many tracks (default 20)'),
+      top: flexInt(1, 60).optional().describe('With playlistIds/searchQueries: only the best playlists by share'),
+      minShared: flexInt(1, 1000).optional().describe('With top: minimum number of shared songs (default 1)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Library & History Check' },
-    async ({ trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs }, extra) => {
+    async (
+      { trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs, searchQueries, searchPages, minItems, top, minShared },
+      extra,
+    ) => {
       const started = Date.now();
       const ctx = await getContext(extractToken(extra), started);
-      if (playlistIds && playlistIds.length > 0) {
+      if ((playlistIds && playlistIds.length > 0) || (searchQueries && searchQueries.length > 0)) {
         return text(
-          await tasteOverlapResult(ctx, started, { playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, includeFavorites, samples, newSongs }),
+          await tasteOverlapResult(ctx, started, {
+            playlistIds,
+            excludeOwnPlaylists,
+            breakdownPlaylistIds,
+            includeFavorites,
+            samples,
+            newSongs,
+            searchQueries,
+            searchPages,
+            minItems,
+            top,
+            minShared,
+          }),
         );
       }
       const ids = dedupe(trackIds);
@@ -1995,19 +2043,27 @@ export function registerMaximTools(server: McpServer) {
 
   server.tool(
     'tidal_taste_overlap',
-    'Compare foreign playlists (e.g. all public playlists of another user) with the own library: all own playlists except "Tagesmix ·" ones and the excluded ones, plus the favorites. Other versions of a song count as the same song (same ISRC or same title + artist). Returns per playlist and in total how many songs are shared and their share, optionally a breakdown of the shared songs by own playlists (e.g. genre playlists), examples, and songs not in the library yet (for discovery). If complete is false, call again with the same arguments – progress is cached.',
+    'Compare foreign playlists (e.g. all public playlists of another user, or user playlists found by searchQueries) with the own library: all own playlists except "Tagesmix ·" ones and the excluded ones, plus the favorites. Other versions of a song count as the same song (same ISRC or same title + artist). Returns per playlist and in total how many songs are shared and their share (with top: ranked by share), optionally a breakdown of the shared songs by own playlists (e.g. genre playlists), examples, and songs not in the library yet (for discovery). Tidal does not reveal who made other users\' playlists. If complete is false, call again with the same arguments – progress is cached.',
     {
-      playlistIds: z.array(z.string().min(1)).min(1).max(60).describe('Foreign playlist IDs to compare'),
+      playlistIds: z.array(z.string().min(1)).max(60).optional().describe('Foreign playlist IDs to compare'),
       excludeOwnPlaylists: z.array(z.string()).max(50).optional().describe('Own playlists (ID or name) that should not count as own taste'),
       breakdownPlaylistIds: z.array(z.string()).max(60).optional().describe('Own playlists (e.g. genre playlists) to break the shared songs down by'),
       includeFavorites: z.boolean().optional().describe('Count favorited tracks as own (default true)'),
       samples: z.number().int().min(0).max(40).optional().describe('Examples of shared songs (default 10)'),
       newSongs: z.number().int().min(0).max(300).optional().describe('Songs from these playlists that are not in the own library yet, most frequent first (default 0)'),
+      searchQueries: z.array(z.string().min(1)).max(20).optional().describe('Find user playlists by these searches and compare them too (own playlists are left out)'),
+      searchPages: z.number().int().min(1).max(5).optional().describe('With searchQueries: result pages per query (default 1)'),
+      minItems: z.number().int().min(0).max(10000).optional().describe('With searchQueries: only playlists with at least this many tracks (default 20)'),
+      top: z.number().int().min(1).max(60).optional().describe('Only the best playlists by share'),
+      minShared: z.number().int().min(1).max(1000).optional().describe('With top: minimum number of shared songs (default 1)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Taste Overlap' },
     async (args, extra) => {
       const started = Date.now();
       const ctx = await getContext(extractToken(extra), started);
+      if ((args.playlistIds ?? []).length === 0 && (args.searchQueries ?? []).length === 0) {
+        throw new Error('playlistIds oder searchQueries angeben');
+      }
       return text(await tasteOverlapResult(ctx, started, args));
     },
   );
