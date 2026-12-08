@@ -368,12 +368,14 @@ interface TrackMeta {
   title: string;
   artists: string[];
   isrc?: string;
+  pop?: number; // Tidal-Popularität 0–1 (-1 = unbekannt)
 }
 
 interface CachedTrack {
   t?: string;
   a?: string[];
   i?: string;
+  p?: number;
   x?: number;
 }
 
@@ -418,6 +420,7 @@ async function fetchTrackBatch(ctx: Ctx, ids: string[]): Promise<Map<string, Tra
       title: typeof attrs.title === 'string' ? attrs.title : '',
       artists,
       isrc: typeof attrs.isrc === 'string' && attrs.isrc ? attrs.isrc.toUpperCase() : undefined,
+      pop: typeof attrs.popularity === 'number' ? attrs.popularity : -1,
     });
   }
   return out;
@@ -436,7 +439,13 @@ async function getTrackDetails(ctx: Ctx, ids: string[], until: number): Promise<
     const c = cached[i];
     if (c && typeof c === 'object' && c.x) missing.add(id);
     else if (c && typeof c === 'object' && typeof c.t === 'string') {
-      map.set(id, { id, title: c.t, artists: Array.isArray(c.a) ? c.a.map(String) : [], isrc: c.i ? String(c.i) : undefined });
+      map.set(id, {
+        id,
+        title: c.t,
+        artists: Array.isArray(c.a) ? c.a.map(String) : [],
+        isrc: c.i ? String(c.i) : undefined,
+        pop: typeof c.p === 'number' ? c.p : undefined,
+      });
     } else toFetch.push(id);
   });
 
@@ -518,7 +527,7 @@ async function getTrackDetails(ctx: Ctx, ids: string[], until: number): Promise<
       const meta = fetched.get(id);
       if (meta) {
         map.set(id, meta);
-        pipe.set(`mx:t:${id}`, { t: meta.title, a: meta.artists, i: meta.isrc ?? '' }, { ex: TRACK_TTL_S });
+        pipe.set(`mx:t:${id}`, { t: meta.title, a: meta.artists, i: meta.isrc ?? '', p: meta.pop }, { ex: TRACK_TTL_S });
         writes++;
       } else {
         missing.add(id);
@@ -1119,7 +1128,7 @@ async function cacheTrackMetas(metas: Map<string, TrackMeta>): Promise<void> {
   try {
     for (const part of chunk(Array.from(metas.values()), 200)) {
       const pipe = kv().pipeline();
-      for (const m of part) pipe.set(`mx:t:${m.id}`, { t: m.title, a: m.artists, i: m.isrc ?? '' }, { ex: TRACK_TTL_S });
+      for (const m of part) pipe.set(`mx:t:${m.id}`, { t: m.title, a: m.artists, i: m.isrc ?? '', p: m.pop }, { ex: TRACK_TTL_S });
       await pipe.exec();
     }
   } catch {
@@ -1189,7 +1198,13 @@ async function foreignItemIds(ctx: Ctx, playlist: ForeignPlaylist | undefined, i
       const artists = rels.map((r: any) => names.get(String(r?.id)) ?? '').filter((x: string) => x.length > 0);
       if (typeof a.title === 'string' && a.title && artists.length > 0) {
         const tid = String(inc.id);
-        metas.set(tid, { id: tid, title: a.title, artists, isrc: typeof a.isrc === 'string' && a.isrc ? a.isrc.toUpperCase() : undefined });
+        metas.set(tid, {
+          id: tid,
+          title: a.title,
+          artists,
+          isrc: typeof a.isrc === 'string' && a.isrc ? a.isrc.toUpperCase() : undefined,
+          pop: typeof a.popularity === 'number' ? a.popularity : undefined,
+        });
       }
     }
     for (const item of page.data) {
@@ -1213,6 +1228,47 @@ async function foreignItemIds(ctx: Ctx, playlist: ForeignPlaylist | undefined, i
     }
   }
   return { ids, complete, error };
+}
+
+// Bekanntheit (Tidal-Popularität 0–1) für Tracks nachladen, deren Zwischenspeicher sie noch nicht kennt
+async function fillPopularity(ctx: Ctx, metas: Map<string, TrackMeta>, ids: string[], until: number): Promise<boolean> {
+  const need = dedupe(ids).filter((id) => {
+    const m = metas.get(id);
+    return m !== undefined && m.pop === undefined;
+  });
+  if (need.length === 0) return true;
+  let complete = true;
+  await mapLimit(chunk(need, TRACK_BATCH), 3, async (batch) => {
+    if (Date.now() > until) {
+      complete = false;
+      return;
+    }
+    let found: Map<string, TrackMeta>;
+    try {
+      found = await fetchTrackBatch(ctx, batch);
+    } catch {
+      complete = false;
+      return;
+    }
+    const pipe = kv().pipeline();
+    let writes = 0;
+    for (const id of batch) {
+      const m = metas.get(id);
+      if (!m) continue;
+      const f = found.get(id);
+      m.pop = f && typeof f.pop === 'number' ? f.pop : -1;
+      pipe.set(`mx:t:${id}`, { t: m.title, a: m.artists, i: m.isrc ?? '', p: m.pop }, { ex: TRACK_TTL_S });
+      writes++;
+    }
+    if (writes > 0) {
+      try {
+        await pipe.exec();
+      } catch {
+        // nur Zwischenspeicher
+      }
+    }
+  });
+  return complete;
 }
 
 function songLabel(meta: TrackMeta | undefined): string | null {
@@ -1346,6 +1402,9 @@ interface OverlapArgs {
   // Rangliste: Playlists nach Anteil sortieren (mit Mindestzahl gemeinsamer Songs) und kürzen
   top?: number;
   minShared?: number;
+  // 'rare': nach gemeinsamen wenig bekannten Interpreten/Songs sortieren (Tidal-Popularität < rareBelow)
+  rankBy?: 'share' | 'shared' | 'rare';
+  rareBelow?: number;
 }
 
 async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs): Promise<Record<string, unknown>> {
@@ -1477,31 +1536,6 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
   }
 
   const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
-  const perList = pids.map((pid) => {
-    const entry = lists.get(pid);
-    const songs = new Set<number>();
-    for (const id of entry?.ids ?? []) {
-      const g = groupOf.get(id);
-      if (g !== undefined) songs.add(g);
-    }
-    let shared = 0;
-    songs.forEach((g) => {
-      if (groups[g].owned) shared++;
-    });
-    const p = info.list.get(pid);
-    return {
-      id: pid,
-      name: p?.name ?? null,
-      followers: p?.followers ?? null,
-      tracks: entry?.ids.length ?? 0,
-      songs: songs.size,
-      shared,
-      share: pct(shared, songs.size),
-      complete: entry?.complete ?? false,
-      error: entry?.error,
-    };
-  });
-
   const ownedGroups = groups.filter((g) => g.owned);
   const label = (g: Group): string | null => {
     for (const id of g.ids) {
@@ -1511,6 +1545,75 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     return null;
   };
   const byFrequency = (a: Group, b: Group) => b.lists.size - a.lists.size || a.first - b.first;
+
+  // Bekanntheit der gemeinsamen Songs (höchste Popularität unter den Fassungen eines Songs)
+  const rareBelow = args.rareBelow ?? 0.3;
+  const reps = ownedGroups.map((g) => g.ids.find((id) => details.map.has(id))).filter((id): id is string => id !== undefined);
+  const popComplete = await fillPopularity(ctx, details.map, reps, started + 52000);
+  const popOf = (g: Group): number | null => {
+    let best: number | null = null;
+    for (const id of g.ids) {
+      const v = details.map.get(id)?.pop;
+      if (typeof v === 'number' && v >= 0) best = best === null ? v : Math.max(best, v);
+    }
+    return best;
+  };
+  const artistOf = (g: Group): string | null => {
+    for (const id of g.ids) {
+      const a = details.map.get(id)?.artists[0];
+      if (a) return a;
+    }
+    return null;
+  };
+  const median = (values: number[]): number | null => {
+    if (values.length === 0) return null;
+    const v = values.slice().sort((a, b) => a - b);
+    const mid = Math.floor(v.length / 2);
+    return Math.round((v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2) * 100) / 100;
+  };
+
+  const perList = pids.map((pid) => {
+    const entry = lists.get(pid);
+    const songs = new Set<number>();
+    for (const id of entry?.ids ?? []) {
+      const g = groupOf.get(id);
+      if (g !== undefined) songs.add(g);
+    }
+    let shared = 0;
+    const pops: number[] = [];
+    const rare: Array<{ g: Group; pop: number }> = [];
+    const rareArtists = new Set<string>();
+    songs.forEach((gi) => {
+      const g = groups[gi];
+      if (!g.owned) return;
+      shared++;
+      const pop = popOf(g);
+      if (pop === null) return;
+      pops.push(pop);
+      if (pop < rareBelow) {
+        rare.push({ g, pop });
+        const a = artistOf(g);
+        if (a) rareArtists.add(a.toLowerCase());
+      }
+    });
+    rare.sort((a, b) => a.pop - b.pop);
+    const p = info.list.get(pid);
+    return {
+      id: pid,
+      name: p?.name ?? null,
+      followers: p?.followers ?? null,
+      tracks: entry?.ids.length ?? 0,
+      songs: songs.size,
+      shared,
+      share: pct(shared, songs.size),
+      rare: rare.length,
+      rareArtists: rareArtists.size,
+      medianPop: median(pops),
+      rareExamples: args.rankBy === 'rare' ? rare.slice(0, 3).map((r) => `${label(r.g) ?? "?"} (${Math.round(r.pop * 100) / 100})`) : undefined,
+      complete: entry?.complete ?? false,
+      error: entry?.error,
+    };
+  });
 
   // Aufschlüsselung der gemeinsamen Songs nach eigenen Playlists (z. B. Genres)
   let breakdown: Array<{ id: string; name: string; shared: number }> | undefined;
@@ -1537,14 +1640,24 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     breakdown.sort((a, b) => b.shared - a.shared);
   }
 
-  const complete = index.complete && details.complete && pids.every((pid) => lists.get(pid)?.complete === true);
+  const complete =
+    index.complete && details.complete && popComplete && pids.every((pid) => lists.get(pid)?.complete === true);
   let ranked = perList;
-  if (args.top || args.minShared) {
+  if (args.top || args.minShared || args.rankBy) {
+    const order =
+      args.rankBy === 'rare'
+        ? (a: (typeof perList)[number], b: (typeof perList)[number]) =>
+            b.rareArtists - a.rareArtists || b.rare - a.rare || b.shared - a.shared
+        : args.rankBy === 'shared'
+          ? (a: (typeof perList)[number], b: (typeof perList)[number]) => b.shared - a.shared || b.share - a.share
+          : (a: (typeof perList)[number], b: (typeof perList)[number]) => b.share - a.share || b.shared - a.shared;
     ranked = perList
       .filter((p) => p.shared >= (args.minShared ?? 1))
-      .sort((a, b) => b.share - a.share || b.shared - a.shared)
+      .sort(order)
       .slice(0, args.top ?? perList.length);
   }
+  const sampleOrder =
+    args.rankBy === 'rare' ? (a: Group, b: Group) => (popOf(a) ?? 2) - (popOf(b) ?? 2) || byFrequency(a, b) : byFrequency;
   return {
     complete,
     library: librarySummary(index),
@@ -1556,9 +1669,10 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
     breakdown,
     samples: ownedGroups
       .slice()
-      .sort(byFrequency)
+      .sort(sampleOrder)
       .slice(0, args.samples ?? 10)
-      .map((g) => ({ song: label(g), where: g.owned, inPlaylists: g.lists.size })),
+      .map((g) => ({ song: label(g), where: g.owned, inPlaylists: g.lists.size, pop: popOf(g) ?? undefined })),
+    rareBelow: args.rankBy === 'rare' ? rareBelow : undefined,
     newSongs:
       (args.newSongs ?? 0) > 0
         ? groups
@@ -1803,10 +1917,29 @@ export function registerMaximTools(server: McpServer) {
       maxItems: flexInt(1, 10000).optional().describe('With searchQueries: only playlists with at most this many tracks (default 1000)'),
       top: flexInt(1, 60).optional().describe('With playlistIds/searchQueries: only the best playlists by share'),
       minShared: flexInt(1, 1000).optional().describe('With top: minimum number of shared songs (default 1)'),
+      rankBy: z.enum(['share', 'shared', 'rare']).optional().describe('With top: ranking (see tidal_taste_overlap)'),
+      rareBelow: z.coerce.number().min(0).max(1).optional().describe('Popularity below which a song counts as little-known (default 0.3)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Library & History Check' },
     async (
-      { trackIds, windowDays, includeFavorites, playlistIds, excludeOwnPlaylists, breakdownPlaylistIds, samples, newSongs, searchQueries, searchPages, minItems, maxItems, top, minShared },
+      {
+        trackIds,
+        windowDays,
+        includeFavorites,
+        playlistIds,
+        excludeOwnPlaylists,
+        breakdownPlaylistIds,
+        samples,
+        newSongs,
+        searchQueries,
+        searchPages,
+        minItems,
+        maxItems,
+        top,
+        minShared,
+        rankBy,
+        rareBelow,
+      },
       extra,
     ) => {
       const started = Date.now();
@@ -1826,6 +1959,8 @@ export function registerMaximTools(server: McpServer) {
             maxItems,
             top,
             minShared,
+            rankBy,
+            rareBelow,
           }),
         );
       }
@@ -2154,8 +2289,18 @@ export function registerMaximTools(server: McpServer) {
       searchPages: z.number().int().min(1).max(5).optional().describe('With searchQueries: result pages per query (default 1)'),
       minItems: z.number().int().min(0).max(10000).optional().describe('With searchQueries: only playlists with at least this many tracks (default 20)'),
       maxItems: z.number().int().min(1).max(10000).optional().describe('With searchQueries: only playlists with at most this many tracks (default 1000)'),
-      top: z.number().int().min(1).max(60).optional().describe('Only the best playlists by share'),
+      top: z.number().int().min(1).max(60).optional().describe('Only the best playlists (by share, or as rankBy says)'),
       minShared: z.number().int().min(1).max(1000).optional().describe('With top: minimum number of shared songs (default 1)'),
+      rankBy: z
+        .enum(['share', 'shared', 'rare'])
+        .optional()
+        .describe('Ranking: share (default), shared (number of shared songs) or rare (shared little-known artists/songs first)'),
+      rareBelow: z.coerce
+        .number()
+        .min(0)
+        .max(1)
+        .optional()
+        .describe('Tidal popularity (0–1) below which a shared song counts as little-known (default 0.3)'),
     },
     { readOnlyHint: true, destructiveHint: false, openWorldHint: true, title: 'Taste Overlap' },
     async (args, extra) => {
