@@ -1608,7 +1608,8 @@ async function tasteOverlapResult(ctx: Ctx, started: number, args: OverlapArgs):
   // Bekanntheit der gemeinsamen Songs: Interpret (höchste Popularität unter den beteiligten Interpreten)
   // oder Track (höchste Popularität unter den Fassungen eines Songs)
   const rareBy = args.rareBy ?? 'artist';
-  const rareBelow = args.rareBelow ?? (rareBy === 'artist' ? 0.35 : 0.3);
+  // geeicht an Maxims Bibliothek: Bécaud 0,41 · Dietrich 0,57 · Knef 0,62 · Aznavour 0,72 · Piaf 0,73
+  const rareBelow = args.rareBelow ?? (rareBy === 'artist' ? 0.63 : 0.3);
   const reps = ownedGroups.map((g) => g.ids.find((id) => details.map.has(id))).filter((id): id is string => id !== undefined);
   const trackPopComplete = await fillPopularity(ctx, details.map, reps, started + 50000);
   const artistIdsOf = (g: Group): string[] => {
@@ -2388,7 +2389,7 @@ export function registerMaximTools(server: McpServer) {
         .min(0)
         .max(1)
         .optional()
-        .describe('Tidal popularity (0–1) below which a shared song counts as little-known (default 0.35 for artists, 0.3 for tracks)'),
+        .describe('Tidal popularity (0–1) below which a shared song counts as little-known (default 0.63 for artists, 0.3 for tracks)'),
       rareBy: z
         .enum(['artist', 'track'])
         .optional()
